@@ -14,7 +14,7 @@ path = "src/main.rs"
 [dependencies]
 cattysend-core = { path = "../cattysend-core" }
 cattysend-proto = { path = "../cattysend-proto" }
-tonic = "0.12"
+tonic = "0.14"
 tokio-stream = { workspace = true }
 tokio = { workspace = true }
 async-trait = "0.1"
@@ -29,4 +29,4 @@ tracing-subscriber = { workspace = true }
 tracing-log = "0.2"
 
 hostname = "0.4"
-zbus = { version = "4", default-features = false, features = ["tokio"] }
+zbus = { version = "6", default-features = false, features = ["tokio"] }
