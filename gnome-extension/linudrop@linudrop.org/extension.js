@@ -166,7 +166,6 @@ class LinuDropIndicator extends PanelMenu.Button {
         this._proxy = null;
         this._hoverTimeoutId = 0;
         this._signalIds = [];
-        this._receiving = false;
         this._daemonState = 'idle';
 
         this._buildMenu();
@@ -768,11 +767,6 @@ class LinuDropIndicator extends PanelMenu.Button {
             // Click row -> paste & send (or open file chooser window if clipboard empty)
             item.connect('activate', () => this._pasteAndSend(dev, true));
 
-            // Allow dropping dragged files directly onto a device row in the popup
-            item._delegate = {
-                handleDragOver: () => this._onDeviceDragOver(dev, item),
-            };
-
             this._devicesSection.addMenuItem(item);
         }
     }
@@ -786,7 +780,7 @@ class LinuDropIndicator extends PanelMenu.Button {
                     this._sendFiles(dev, paths);
                 } else if (fallbackOpenWindow) {
                     this.menu.close();
-                    GLib.spawn_command_line_async('linudrop');
+                    this._launchOrActivateWindow();
                 } else {
                     this._statusLabel.text = T.clipboardEmpty;
                     Main.notify('linuDrop', T.clipboardEmpty);
