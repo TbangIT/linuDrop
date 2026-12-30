@@ -209,7 +209,7 @@ pub fn App() -> Element {
 
                 let handle = spawn(async move {
                     let options = SendOptions {
-                        wifi_interface: "wlan0".to_string(),
+                        wifi_interface: "wlp1s0".to_string(),
                         use_5ghz: current_settings.supports_5ghz,
                         sender_name: current_settings.device_name.clone(),
                     };

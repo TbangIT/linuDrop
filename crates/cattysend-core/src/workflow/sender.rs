@@ -6,12 +6,15 @@
 //! 3. 通过 BLE 连接接收端并发送 P2P 信息
 //! 4. 等待接收端连接和下载文件
 
-use crate::ble::{BleClient, DiscoveredDevice};
+use crate::ble::{BleClient, BleScanner, DiscoveredDevice, GattServer};
+use crate::config::BrandId;
 use crate::crypto::BleSecurityPersistent;
 use crate::transfer::{FileEntry, TransferServer, TransferTask};
 use crate::wifi::{P2pConfig, WiFiP2pSender};
 use std::path::PathBuf;
 use std::sync::Arc;
+use std::time::Duration;
+use log::{info, warn};
 use tokio::sync::mpsc;
 
 /// 发送进度回调
@@ -39,11 +42,11 @@ pub struct SendOptions {
 impl Default for SendOptions {
     fn default() -> Self {
         Self {
-            wifi_interface: "wlan0".to_string(),
+            wifi_interface: crate::wifi::detect_default_wifi_interface(),
             use_5ghz: true,
             sender_name: hostname::get()
                 .map(|h| h.to_string_lossy().to_string())
-                .unwrap_or_else(|_| "Cattysend".to_string()),
+                .unwrap_or_else(|_| "linuDrop".to_string()),
         }
     }
 }
@@ -79,9 +82,9 @@ impl Sender {
         files: Vec<PathBuf>,
         callback: &C,
     ) -> anyhow::Result<()> {
-        callback.on_status("准备发送...");
+        callback.on_status("Preparing transfer...");
 
-        // 准备文件信息
+        // Prepare file entries
         let mut file_entries = Vec::new();
         let mut _total_size: u64 = 0;
 
@@ -94,7 +97,6 @@ impl Sender {
             let size = metadata.len();
             _total_size += size;
 
-            // 猜测 MIME 类型
             let mime_type = mime_guess::from_path(path)
                 .first()
                 .map(|m| m.to_string())
@@ -108,11 +110,52 @@ impl Sender {
             });
         }
 
-        callback.on_status("创建 WiFi 热点...");
+        callback.on_status("Preparing wireless environment...");
 
-        // 创建传输任务
         let task_id = uuid::Uuid::new_v4().to_string();
-        let sender_id = format!("{:04x}", rand::random::<u16>());
+
+        async fn refresh_target_device(target: &DiscoveredDevice, max_wait: Duration) -> DiscoveredDevice {
+            match BleScanner::new().await {
+                Ok(scanner) => {
+                    match scanner.resolve_live_target(target, max_wait).await {
+                        Ok(Some(fresh)) => {
+                            info!("Refreshed live BLE target '{}' -> {}", fresh.name, fresh.address);
+                            fresh
+                        }
+                        Ok(None) => {
+                            warn!("Live BLE target refresh timed out/not found, keeping initial address {}", target.address);
+                            target.clone()
+                        }
+                        Err(e) => {
+                            warn!("Live BLE target refresh error ({:?}), keeping initial address {}", e, target.address);
+                            target.clone()
+                        }
+                    }
+                }
+                Err(e) => {
+                    warn!("Failed to create scanner for target refresh ({:?}), keeping initial address {}", e, target.address);
+                    target.clone()
+                }
+            }
+        }
+
+        let mut target_device = refresh_target_device(device, Duration::from_millis(2500)).await;
+
+        // Start BLE GattServer advertisement so receiver sees sender name/brand/id
+        let mac_for_ble = self
+            .wifi_sender
+            .get_mac_address()
+            .unwrap_or_else(|_| "02:00:00:00:00:00".to_string());
+        let gatt_server = GattServer::new(
+            mac_for_ble,
+            self.options.sender_name.clone(),
+            self.security.get_public_key().to_string(),
+        )?
+        .with_security(self.security.clone())
+        .with_brand(BrandId::Xiaomi)
+        .with_5ghz_support(self.options.use_5ghz);
+        let sender_id = gatt_server.sender_id().to_string();
+        let _gatt_handle = gatt_server.start().await?;
 
         let task = TransferTask {
             task_id: task_id.clone(),
@@ -121,52 +164,75 @@ impl Sender {
             sender_name: self.options.sender_name.clone(),
         };
 
-        // 启动传输服务器
         let mut server = TransferServer::new(task);
-        let port = server.start().await?;
+        let port = server.start_tls().await?;
 
-        callback.on_status(&format!("服务器启动于端口 {}", port));
+        callback.on_status(&format!("Server listening on port {}", port));
 
-        // 创建 WiFi P2P 热点
-        let p2p_info = self.wifi_sender.create_group(port as i32).await?;
+        let p2p_info = self.wifi_sender.create_group(i32::from(port)).await?;
 
-        callback.on_status(&format!("热点已创建: {}", p2p_info.ssid));
+        if self.wifi_sender.is_concurrent().await {
+            callback.on_status(&format!("Hotspot active (seamless): {}", p2p_info.ssid));
+        } else {
+            callback.on_status(&format!("Hotspot active: {}", p2p_info.ssid));
+        }
+        callback.on_status("Connecting to receiver via BLE...");
 
-        // 连接到接收端 BLE 设备
-        callback.on_status("连接到接收端...");
+        let ble_client = match BleClient::new().await {
+            Ok(c) => c.with_security(self.security.clone()),
+            Err(e) => {
+                let _ = self.wifi_sender.stop_group().await;
+                return Err(e.into());
+            }
+        };
 
-        let ble_client = BleClient::new().await?.with_security(self.security.clone());
-        let _device_info = ble_client
-            .connect_and_handshake(&device.address, &p2p_info, &sender_id)
-            .await?;
+        let res = ble_client
+            .connect_and_handshake(&target_device.address, &p2p_info, &sender_id)
+            .await;
 
-        callback.on_status("等待接收端连接...");
+        let (_device_info, ble_device) = match res {
+            Ok(r) => r,
+            Err(first_err) => {
+                log::warn!("First BLE handshake to {} failed ({}), running live BLE target re-scan...", target_device.address, first_err);
+                callback.on_status("Re-scanning receiver via BLE...");
+                target_device = refresh_target_device(&target_device, Duration::from_secs(3)).await;
+                match ble_client
+                    .connect_and_handshake(&target_device.address, &p2p_info, &sender_id)
+                    .await
+                {
+                    Ok(r) => r,
+                    Err(e) => {
+                        let _ = self.wifi_sender.stop_group().await;
+                        return Err(e.into());
+                    }
+                }
+            }
+        };
 
-        // 订阅传输状态
+        callback.on_status("Waiting for receiver to connect...");
+
         let mut status_rx = server.subscribe_status_async().await;
 
-        // 等待传输完成或超时
-        let timeout = std::time::Duration::from_secs(300); // 5 分钟超时
+        let timeout = std::time::Duration::from_secs(300);
         let result = tokio::time::timeout(timeout, async {
             loop {
                 match status_rx.recv().await {
                     Ok(crate::transfer::TransferStatus::Completed) => {
-                        callback.on_status("传输完成！");
+                        callback.on_status("Transfer complete!");
                         return Ok(());
                     }
                     Ok(crate::transfer::TransferStatus::Rejected(reason)) => {
-                        return Err(anyhow::anyhow!("接收端拒绝: {}", reason));
+                        return Err(anyhow::anyhow!("Rejected by receiver: {}", reason));
                     }
                     Ok(crate::transfer::TransferStatus::Transferring { progress }) => {
                         let percent = (progress * 100.0) as u64;
                         callback.on_progress(percent, 100);
                     }
                     Ok(crate::transfer::TransferStatus::Failed(e)) => {
-                        return Err(anyhow::anyhow!("传输失败: {}", e));
+                        return Err(anyhow::anyhow!("Transfer failed: {}", e));
                     }
                     Err(e) => {
-                        // 通道关闭，可能是服务器停止
-                        return Err(anyhow::anyhow!("状态通道错误: {}", e));
+                        return Err(anyhow::anyhow!("Status channel error: {}", e));
                     }
                     _ => {}
                 }
@@ -174,8 +240,8 @@ impl Sender {
         })
         .await;
 
-        // 清理
-        self.wifi_sender.stop_group().await?;
+        let _ = ble_device.disconnect().await;
+        let _ = self.wifi_sender.stop_group().await;
 
         match result {
             Ok(Ok(())) => {
@@ -183,7 +249,7 @@ impl Sender {
                 Ok(())
             }
             Ok(Err(e)) => Err(e),
-            Err(_) => Err(anyhow::anyhow!("传输超时")),
+            Err(_) => Err(anyhow::anyhow!("Transfer timed out")),
         }
     }
 }

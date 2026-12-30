@@ -1,32 +1,24 @@
-//! BLE Client - 用于发送端连接接收端
+//! BLE Client - connects to receiver's GATT Server over BlueZ (`bluer`)
 //!
-//! 提供与 CatShare GATT Server 通信的客户端实现。
-//!
-//! # 连接流程
-//!
-//! 1. 连接到目标设备的 GATT Server
-//! 2. 读取 CHAR_STATUS 获取 DeviceInfo (包含对方公钥)
-//! 3. 派生会话密钥 (ECDH)
-//! 4. 加密 P2pInfo 并写入 CHAR_P2P
-//!
-//! # 安全性
-//!
-//! - 使用 ECDH P-256 密钥协商
-//! - P2pInfo 中的敏感字段 (SSID, PSK, MAC) 使用 AES-256-CTR 加密
-//! - 每次连接使用新的临时密钥对
+//! 1. Connects to target BLE device via `bluer`
+//! 2. Reads `STATUS_CHAR_UUID` to obtain `DeviceInfo` (and receiver's ECDH public key)
+//! 3. Derives ECDH + HKDF session key
+//! 4. Encrypts `P2pInfo` (SSID, PSK, MAC) and writes to `P2P_CHAR_UUID`
+
+use std::str::FromStr;
+use std::sync::Arc;
+use std::time::Duration;
+
+use bluer::gatt::remote::{Characteristic, CharacteristicWriteRequest};
+use bluer::{Adapter, Address, Session};
+use log::{debug, info, warn};
+use tokio::time;
+use uuid::Uuid;
 
 use crate::ble::{DeviceInfo, MAIN_SERVICE_UUID, P2P_CHAR_UUID, STATUS_CHAR_UUID};
 use crate::crypto::{BleSecurity, BleSecurityPersistent};
 use crate::wifi::P2pInfo;
-use btleplug::api::{Central, Characteristic, Manager as _, Peripheral, WriteType};
-use btleplug::platform::{Adapter, Manager, Peripheral as PlatformPeripheral};
-use log::{debug, info, trace};
-use std::sync::Arc;
-use std::time::Duration;
-use tokio::time;
-use uuid::Uuid;
 
-/// BLE 客户端错误
 #[derive(Debug, thiserror::Error)]
 pub enum BleClientError {
     #[error("No Bluetooth adapters found")]
@@ -44,88 +36,165 @@ pub enum BleClientError {
     #[error("Connection failed: {0}")]
     ConnectionFailed(String),
 
-    #[error("IO error: {0}")]
-    IoError(#[from] btleplug::Error),
+    #[error("BlueZ error: {0}")]
+    BluerError(#[from] bluer::Error),
 
     #[error("Protocol error: {0}")]
     ProtocolError(String),
 }
 
 pub struct BleClient {
+    _session: Session,
     adapter: Adapter,
     security: Option<Arc<BleSecurityPersistent>>,
 }
 
 impl BleClient {
     pub async fn new() -> Result<Self, BleClientError> {
-        let manager = Manager::new().await?;
-        let adapters = manager.adapters().await?;
-        let adapter = adapters
-            .into_iter()
-            .next()
-            .ok_or(BleClientError::NoAdapter)?;
+        let session = Session::new().await?;
+        let adapter = session.default_adapter().await?;
+        adapter.set_powered(true).await?;
 
         Ok(Self {
+            _session: session,
             adapter,
             security: None,
         })
     }
 
-    /// 设置持久化安全上下文，使发送端身份保持稳定
+    /// Set persistent security context so sender identity stays consistent
     pub fn with_security(mut self, security: Arc<BleSecurityPersistent>) -> Self {
         self.security = Some(security);
         self
     }
 
-    /// 连接到设备并执行 P2P 握手
-    ///
-    /// 返回接收端的 DeviceInfo
+    /// Connect to receiver GATT server and perform P2P handshake.
+    /// Returns `(DeviceInfo, bluer::Device)` so the caller can keep the BLE link alive during transfer.
     pub async fn connect_and_handshake(
         &self,
         device_address: &str,
         p2p_info: &P2pInfo,
         sender_id: &str,
-    ) -> Result<DeviceInfo, BleClientError> {
-        // 查找目标设备
-        let peripheral = self.find_device(device_address).await?;
+    ) -> Result<(DeviceInfo, bluer::Device), BleClientError> {
+        let addr = Address::from_str(device_address)
+            .map_err(|e| BleClientError::ConnectionFailed(format!("Invalid address: {}", e)))?;
+        let device = self.adapter.device(addr)?;
 
-        // 连接
-        info!("Connecting to BLE device: {}", device_address);
-        peripheral.connect().await?;
+        info!("Connecting to BLE device via bluer with 6s timeout: {}", device_address);
+        let connected = device.is_connected().await.unwrap_or(false);
+        if !connected {
+            let timeout_dur = Duration::from_secs(6);
+            let first_attempt = match time::timeout(timeout_dur, device.connect()).await {
+                Ok(Ok(())) => Ok(()),
+                Ok(Err(e)) => Err(BleClientError::BluerError(e)),
+                Err(_) => {
+                    let _ = device.disconnect().await;
+                    Err(BleClientError::ConnectionFailed(format!(
+                        "BLE connect timed out after {}s",
+                        timeout_dur.as_secs()
+                    )))
+                }
+            };
+            if let Err(first_err) = first_attempt {
+                warn!(
+                    "Initial BLE connect to {} failed ({}), cleaning stale unpaired BLE links and retrying...",
+                    device_address, first_err
+                );
+                if let Ok(addrs) = self.adapter.device_addresses().await {
+                    for other_addr in addrs {
+                        if other_addr != addr
+                            && let Ok(other_dev) = self.adapter.device(other_addr)
+                        {
+                            let is_conn = other_dev.is_connected().await.unwrap_or(false);
+                            let is_paired = other_dev.is_paired().await.unwrap_or(true);
+                            let is_trusted = other_dev.is_trusted().await.unwrap_or(true);
+                            if is_conn && !is_paired && !is_trusted {
+                                let _ = other_dev.disconnect().await;
+                            }
+                        }
+                    }
+                }
+                time::sleep(Duration::from_millis(400)).await;
+                match time::timeout(timeout_dur, device.connect()).await {
+                    Ok(Ok(())) => {}
+                    Ok(Err(e)) => return Err(BleClientError::BluerError(e)),
+                    Err(_) => {
+                        let _ = device.disconnect().await;
+                        return Err(BleClientError::ConnectionFailed(format!(
+                            "BLE connect timed out after {}s",
+                            timeout_dur.as_secs()
+                        )));
+                    }
+                }
+            }
+        }
 
-        // 等待连接稳定
-        time::sleep(Duration::from_millis(500)).await;
+        // Wait for BlueZ GATT service resolution with bounded timeout
+        let resolve_res = time::timeout(Duration::from_secs(6), async {
+            for _ in 0..30 {
+                if device.is_services_resolved().await.unwrap_or(false) {
+                    return Ok(());
+                }
+                time::sleep(Duration::from_millis(200)).await;
+            }
+            Err(BleClientError::ConnectionFailed("GATT services resolution timed out".into()))
+        }).await;
 
-        // 请求更大的 MTU
-        // Note: btleplug 不直接支持 MTU 请求，跳过
+        match resolve_res {
+            Ok(Ok(())) => {}
+            Ok(Err(e)) => {
+                let _ = device.disconnect().await;
+                return Err(e);
+            }
+            Err(_) => {
+                let _ = device.disconnect().await;
+                return Err(BleClientError::ConnectionFailed("GATT services resolution timed out".into()));
+            }
+        }
 
-        // 发现服务
-        debug!("Discovering GATT services...");
-        peripheral.discover_services().await?;
+        let status_char = self.find_characteristic(&device, STATUS_CHAR_UUID).await?;
+        if let Ok(flags) = status_char.flags().await {
+            info!("STATUS_CHAR flags: {:?}", flags);
+            if flags.notify || flags.indicate {
+                match status_char.notify().await {
+                    Ok(_stream) => info!("Subscribed to STATUS_CHAR notifications"),
+                    Err(e) => debug!("STATUS_CHAR notify subscribe skipped: {}", e),
+                }
+            }
+        }
 
-        // 查找并读取 STATUS 特征
-        let status_char = self.find_characteristic(&peripheral, STATUS_CHAR_UUID)?;
-        let status_data = peripheral.read(&status_char).await?;
+        let status_read_fut = status_char.read();
+        let status_data = match time::timeout(Duration::from_secs(6), status_read_fut).await {
+            Ok(Ok(data)) => data,
+            Ok(Err(e)) => {
+                let _ = device.disconnect().await;
+                return Err(BleClientError::BluerError(e));
+            }
+            Err(_) => {
+                let _ = device.disconnect().await;
+                return Err(BleClientError::ConnectionFailed("GATT read STATUS_CHAR timed out".into()));
+            }
+        };
+
+        let raw_status = String::from_utf8_lossy(&status_data);
+        info!("Raw Remote DeviceInfo JSON: {}", raw_status);
+
         let device_info: DeviceInfo = serde_json::from_slice(&status_data)
             .map_err(|e| BleClientError::ProtocolError(format!("Invalid DeviceInfo: {}", e)))?;
 
         debug!(
-            "Remote DeviceInfo: state={}, mac={}",
-            device_info.state, device_info.mac
+            "Remote DeviceInfo: state={}, mac={}, cat_share={:?}",
+            device_info.state, device_info.mac, device_info.cat_share
         );
-        trace!("Full DeviceInfo: {:?}", device_info);
 
-        // 如果对方提供了公钥，派生会话密钥并加密 P2P 信息
         let p2p_data = if let Some(peer_key) = &device_info.key {
             let (sender_public_key, cipher) = if let Some(sec) = &self.security {
-                // 使用持久化上下文
                 let pub_key = sec.get_public_key().to_string();
                 let cip = sec.derive_session_key(peer_key).map_err(|e| {
                     BleClientError::ProtocolError(format!("Key exchange failed: {}", e))
                 })?;
                 (pub_key, cip)
             } else {
-                // 回退到临时上下文
                 let security = BleSecurity::new().map_err(|e| {
                     BleClientError::ProtocolError(format!("Failed to init security: {}", e))
                 })?;
@@ -136,8 +205,7 @@ impl BleClient {
                 (pub_key, cip)
             };
 
-            // 加密 P2P 信息
-            let encrypted_p2p = P2pInfo::with_encryption(
+            let mut encrypted_p2p = P2pInfo::with_encryption(
                 sender_id.to_string(),
                 cipher
                     .encrypt(&p2p_info.ssid)
@@ -151,58 +219,73 @@ impl BleClient {
                 p2p_info.port,
                 sender_public_key,
             );
-            serde_json::to_vec(&encrypted_p2p)
-                .map_err(|e| BleClientError::ProtocolError(e.to_string()))?
+            encrypted_p2p.freq = p2p_info.freq;
+            let json_bytes = serde_json::to_vec(&encrypted_p2p)
+                .map_err(|e| BleClientError::ProtocolError(e.to_string()))?;
+            info!(
+                "Prepared encrypted P2pInfo JSON ({} bytes, freq={:?})",
+                json_bytes.len(),
+                encrypted_p2p.freq
+            );
+            json_bytes
         } else {
-            // 不加密
             serde_json::to_vec(p2p_info)
                 .map_err(|e| BleClientError::ProtocolError(e.to_string()))?
         };
 
-        // 写入 P2P 特征
-        let p2p_char = self.find_characteristic(&peripheral, P2P_CHAR_UUID)?;
+        let p2p_char = self.find_characteristic(&device, P2P_CHAR_UUID).await?;
+        let mtu = p2p_char.mtu().await.unwrap_or(23);
         info!(
-            "Writing encrypted P2P info ({} bytes) to receiver",
-            p2p_data.len()
+            "Writing encrypted P2P info ({} bytes, negotiated MTU={}) to receiver",
+            p2p_data.len(),
+            mtu
         );
-        peripheral
-            .write(&p2p_char, &p2p_data, WriteType::WithResponse)
-            .await?;
 
-        // 断开连接
-        peripheral.disconnect().await?;
+        let write_req = CharacteristicWriteRequest {
+            offset: 0,
+            op_type: bluer::gatt::WriteOp::Request,
+            prepare_authorize: false,
+            ..Default::default()
+        };
 
-        Ok(device_info)
-    }
+        let write_fut = async {
+            if let Err(e) = p2p_char.write_ext(&p2p_data, &write_req).await {
+                warn!("write_ext(Request) failed ({}), trying default write...", e);
+                p2p_char.write(&p2p_data).await?;
+            }
+            Ok::<(), bluer::Error>(())
+        };
 
-    async fn find_device(&self, address: &str) -> Result<PlatformPeripheral, BleClientError> {
-        let peripherals = self.adapter.peripherals().await?;
-
-        for peripheral in peripherals {
-            if let Some(props) = peripheral.properties().await?
-                && props.address.to_string().to_uppercase() == address.to_uppercase()
-            {
-                return Ok(peripheral);
+        match time::timeout(Duration::from_secs(6), write_fut).await {
+            Ok(Ok(())) => {}
+            Ok(Err(e)) => {
+                let _ = device.disconnect().await;
+                return Err(BleClientError::BluerError(e));
+            }
+            Err(_) => {
+                let _ = device.disconnect().await;
+                return Err(BleClientError::ConnectionFailed("GATT write P2P_CHAR timed out".into()));
             }
         }
 
-        Err(BleClientError::DeviceNotFound)
+        // Keep BLE device connected while Wi-Fi P2P & HTTPS transfer proceed
+        Ok((device_info, device))
     }
 
-    fn find_characteristic(
+    async fn find_characteristic(
         &self,
-        peripheral: &PlatformPeripheral,
-        uuid: Uuid,
+        device: &bluer::Device,
+        target_uuid: Uuid,
     ) -> Result<Characteristic, BleClientError> {
-        for service in peripheral.services() {
-            if service.uuid == MAIN_SERVICE_UUID {
-                for char in service.characteristics {
-                    if char.uuid == uuid {
-                        return Ok(char);
+        for service in device.services().await? {
+            if service.uuid().await? == MAIN_SERVICE_UUID {
+                for ch in service.characteristics().await? {
+                    if ch.uuid().await? == target_uuid {
+                        return Ok(ch);
                     }
                 }
             }
         }
-        Err(BleClientError::CharacteristicNotFound(uuid))
+        Err(BleClientError::CharacteristicNotFound(target_uuid))
     }
 }

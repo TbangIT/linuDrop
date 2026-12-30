@@ -35,7 +35,7 @@ pub struct P2pConfig {
 impl Default for P2pConfig {
     fn default() -> Self {
         Self {
-            interface: "wlan0".to_string(),
+            interface: crate::wifi::detect_default_wifi_interface(),
             ssid_prefix: "DIRECT-".to_string(),
             use_5ghz: true,
         }
@@ -52,6 +52,15 @@ pub struct WiFiP2pSender {
     config: P2pConfig,
     nm_client: Arc<Mutex<Option<NmClient>>>,
     active_hotspot: Arc<Mutex<Option<ActiveHotspot>>>,
+    is_concurrent: Arc<Mutex<bool>>,
+    hotspot_ip: Arc<std::sync::Mutex<Option<String>>>,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) struct ParsedP2pGoState {
+    pub info: P2pInfo,
+    pub ip: String,
+    pub concurrent: bool,
 }
 
 impl WiFiP2pSender {
@@ -63,6 +72,8 @@ impl WiFiP2pSender {
             },
             nm_client: Arc::new(Mutex::new(None)),
             active_hotspot: Arc::new(Mutex::new(None)),
+            is_concurrent: Arc::new(Mutex::new(false)),
+            hotspot_ip: Arc::new(std::sync::Mutex::new(None)),
         }
     }
 
@@ -71,7 +82,14 @@ impl WiFiP2pSender {
             config,
             nm_client: Arc::new(Mutex::new(None)),
             active_hotspot: Arc::new(Mutex::new(None)),
+            is_concurrent: Arc::new(Mutex::new(false)),
+            hotspot_ip: Arc::new(std::sync::Mutex::new(None)),
         }
+    }
+
+    /// 当前热点是否以并发 P2P-GO 模式运行（不断开原有 Wi-Fi）
+    pub async fn is_concurrent(&self) -> bool {
+        *self.is_concurrent.lock().await
     }
 
     /// 初始化 NM 客户端
@@ -124,19 +142,106 @@ impl WiFiP2pSender {
     ///
     /// 返回 P2P 信息，包含 SSID、密码和端口
     pub async fn create_group(&self, port: i32) -> anyhow::Result<P2pInfo> {
+        // 1. Check if an external P2P-GO is already active and ready
+        if std::path::Path::new("/run/linudrop-p2p-go/ready").exists()
+            && let Some(parsed) = Self::read_p2p_go_state(port, &self.config.interface)
+        {
+            *self.is_concurrent.lock().await = parsed.concurrent;
+            if let Ok(mut ip_guard) = self.hotspot_ip.lock() {
+                *ip_guard = Some(parsed.ip);
+            }
+            return Ok(parsed.info);
+        }
+
+        // 2. Try starting true Wi-Fi Direct P2P-GO via linudrop-p2p-go (pkexec)
+        if let Some(helper_path) = crate::wifi::find_p2p_helper() {
+            let band = if self.config.use_5ghz { "5g" } else { "2g" };
+            info!(
+                "Starting Wi-Fi Direct P2P-GO via pkexec ({:?}, band={})...",
+                helper_path, band
+            );
+
+            let child = tokio::process::Command::new("pkexec")
+                .arg(&helper_path)
+                .arg("start")
+                .arg(&self.config.interface)
+                .arg(band)
+                .spawn();
+
+            if let Ok(mut child) = child {
+                let deadline = tokio::time::Instant::now() + Duration::from_secs(45);
+                while tokio::time::Instant::now() < deadline {
+                    if std::path::Path::new("/run/linudrop-p2p-go/ready").exists()
+                        && let Some(parsed) = Self::read_p2p_go_state(port, &self.config.interface)
+                    {
+                        *self.is_concurrent.lock().await = parsed.concurrent;
+                        if let Ok(mut ip_guard) = self.hotspot_ip.lock() {
+                            *ip_guard = Some(parsed.ip);
+                        }
+                        tokio::spawn(async move {
+                            let _ = child.wait().await;
+                        });
+                        return Ok(parsed.info);
+                    }
+                    if let Ok(Some(status)) = child.try_wait() {
+                        let err_detail = std::fs::read_to_string("/run/linudrop-p2p-go/error.log")
+                            .ok()
+                            .map(|s| s.trim().to_string())
+                            .filter(|s| !s.is_empty());
+                        if let Some(detail) = err_detail {
+                            warn!(
+                                "linudrop-p2p-go exited early with status {}: {}",
+                                status, detail
+                            );
+                        } else {
+                            warn!("linudrop-p2p-go exited early with status: {}", status);
+                        }
+                        break;
+                    }
+                    tokio::time::sleep(Duration::from_millis(250)).await;
+                }
+            }
+        }
+
+        *self.is_concurrent.lock().await = false;
+        if let Ok(mut ip_guard) = self.hotspot_ip.lock() {
+            *ip_guard = None;
+        }
+
         let (ssid, psk) = self.generate_credentials();
 
-        // 获取 MAC 地址
-        let mac = self.get_mac_address()?;
+        // Get lowercase MAC address
+        let mac = self.get_mac_address()?.to_lowercase();
 
-        // 尝试使用 NmClient (D-Bus) 创建热点
-        match self.create_hotspot_nm(&ssid, &psk).await {
+        // Try NmClient (D-Bus) hotspot first; if 5GHz fails (e.g. regdom/driver), fall back to 2.4GHz
+        let primary_band = if self.config.use_5ghz { "a" } else { "bg" };
+        let mut active_freq = if self.config.use_5ghz { 5220 } else { 2462 };
+        match self.create_hotspot_nm(&ssid, &psk, primary_band).await {
             Ok(_) => {
-                info!("Hotspot created via NetworkManager D-Bus");
+                info!("Hotspot created via NetworkManager D-Bus (band={})", primary_band);
+            }
+            Err(e) if self.config.use_5ghz => {
+                warn!("NM D-Bus 5GHz hotspot failed ({}), retrying on 2.4GHz (bg)", e);
+                match self.create_hotspot_nm(&ssid, &psk, "bg").await {
+                    Ok(_) => {
+                        active_freq = 2462;
+                        info!("Hotspot created via NetworkManager D-Bus (band=bg fallback)");
+                    }
+                    Err(e2) => {
+                        warn!("NM D-Bus 2.4GHz fallback also failed: {}, trying wpa_cli", e2);
+                        if let Err(wpa_err) = self.create_p2p_group_wpa(&ssid, &psk).await {
+                            warn!("wpa_cli also failed: {}", wpa_err);
+                            return Err(anyhow::anyhow!(
+                                "Failed to create hotspot: NM={}, wpa_cli={}",
+                                e2,
+                                wpa_err
+                            ));
+                        }
+                    }
+                }
             }
             Err(e) => {
                 warn!("NM D-Bus hotspot failed: {}, trying wpa_cli", e);
-                // 退回到 wpa_cli
                 if let Err(wpa_err) = self.create_p2p_group_wpa(&ssid, &psk).await {
                     warn!("wpa_cli also failed: {}", wpa_err);
                     return Err(anyhow::anyhow!(
@@ -148,11 +253,12 @@ impl WiFiP2pSender {
             }
         }
 
-        Ok(P2pInfo::new(ssid, psk, mac, port))
+        let freq = detect_interface_freq(&self.config.interface).unwrap_or(active_freq);
+        Ok(P2pInfo::new(ssid, psk, mac, port).with_freq(freq))
     }
 
-    /// 使用 NetworkManager D-Bus 创建热点
-    async fn create_hotspot_nm(&self, ssid: &str, psk: &str) -> anyhow::Result<()> {
+    /// Create Wi-Fi hotspot via NetworkManager D-Bus
+    async fn create_hotspot_nm(&self, ssid: &str, psk: &str, band: &str) -> anyhow::Result<()> {
         self.ensure_nm_client().await?;
 
         let client_guard = self.nm_client.lock().await;
@@ -160,16 +266,14 @@ impl WiFiP2pSender {
             .as_ref()
             .ok_or_else(|| anyhow::anyhow!("NM client not initialized"))?;
 
-        // 先删除可能存在的旧连接
+        // Remove any previous connection with the same name
         let conn_name = format!(
             "cattysend-hotspot-{}",
             &ssid[..std::cmp::min(8, ssid.len())]
         );
         let _ = client.delete_connection_by_name(&conn_name).await;
 
-        let band = if self.config.use_5ghz { "a" } else { "bg" };
-
-        // 创建热点连接配置
+        // Create hotspot connection profile
         let conn_path = client
             .create_hotspot(ssid, psk, band, &self.config.interface)
             .await?;
@@ -234,6 +338,24 @@ impl WiFiP2pSender {
     pub async fn stop_group(&self) -> anyhow::Result<()> {
         debug!("Stopping P2P group/hotspot");
 
+        *self.is_concurrent.lock().await = false;
+        if let Ok(mut ip_guard) = self.hotspot_ip.lock() {
+            *ip_guard = None;
+        }
+
+        // Ask linudrop-p2p-go supervisor to tear down P2P-GO and restore NetworkManager
+        if std::path::Path::new("/run/linudrop-p2p-go").exists()
+            && let Some(helper_path) = crate::wifi::find_p2p_helper()
+        {
+            let _ = tokio::process::Command::new("pkexec")
+                .arg(&helper_path)
+                .arg("stop")
+                .arg(&self.config.interface)
+                .output()
+                .await;
+            return Ok(());
+        }
+
         let hotspot = self.active_hotspot.lock().await.take();
 
         if let Some(info) = hotspot {
@@ -257,7 +379,7 @@ impl WiFiP2pSender {
     }
 
     /// 获取接口 MAC 地址
-    fn get_mac_address(&self) -> anyhow::Result<String> {
+    pub fn get_mac_address(&self) -> anyhow::Result<String> {
         // 尝试从 sysfs 读取
         let path = format!("/sys/class/net/{}/address", self.config.interface);
         if let Ok(mac) = std::fs::read_to_string(&path) {
@@ -276,6 +398,12 @@ impl WiFiP2pSender {
 
     /// 获取热点的 IP 地址
     pub fn get_hotspot_ip(&self) -> anyhow::Result<String> {
+        if let Ok(guard) = self.hotspot_ip.lock()
+            && let Some(ref ip) = *guard
+        {
+            return Ok(ip.clone());
+        }
+
         // 通常热点的 IP 是 10.42.0.1 (nmcli) 或 192.168.49.1 (wpa_supplicant)
         let output = Command::new("ip").args(["-o", "addr", "show"]).output()?;
 
@@ -296,6 +424,81 @@ impl WiFiP2pSender {
         // 返回默认 IP
         Ok("10.42.0.1".to_string())
     }
+
+    fn read_p2p_go_state(port: i32, default_iface: &str) -> Option<ParsedP2pGoState> {
+        let raw = std::fs::read_to_string("/run/linudrop-p2p-go/state.json").ok()?;
+        let parsed = parse_p2p_go_state_json(&raw, port, default_iface)?;
+        info!(
+            "Using active P2P-GO: ssid={}, mac={}, freq={}, ip={}, concurrent={}",
+            parsed.info.ssid,
+            parsed.info.mac,
+            parsed.info.freq.unwrap_or(2437),
+            parsed.ip,
+            parsed.concurrent
+        );
+        Some(parsed)
+    }
+}
+
+pub(crate) fn parse_p2p_go_state_json(
+    raw: &str,
+    port: i32,
+    default_iface: &str,
+) -> Option<ParsedP2pGoState> {
+    let val = serde_json::from_str::<serde_json::Value>(raw).ok()?;
+    let ssid = val.get("ssid")?.as_str()?;
+    let psk = val.get("psk")?.as_str()?;
+    let mac = val.get("mac")?.as_str()?;
+    let iface_name = val
+        .get("iface")
+        .and_then(serde_json::Value::as_str)
+        .unwrap_or(default_iface);
+    let freq = val
+        .get("freq")
+        .and_then(serde_json::Value::as_i64)
+        .and_then(|f| i32::try_from(f).ok())
+        .or_else(|| detect_interface_freq(iface_name))
+        .unwrap_or(2437);
+    let ip = val
+        .get("ip")
+        .and_then(serde_json::Value::as_str)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("192.168.49.1")
+        .to_string();
+    let concurrent = val
+        .get("concurrent")
+        .and_then(serde_json::Value::as_bool)
+        .unwrap_or(true);
+
+    Some(ParsedP2pGoState {
+        info: P2pInfo::new(
+            ssid.to_string(),
+            psk.to_string(),
+            mac.to_lowercase(),
+            port,
+        )
+        .with_freq(freq),
+        ip,
+        concurrent,
+    })
+}
+
+/// Detect the operating frequency (MHz) of a wireless interface via `iw dev <iface> info`
+fn detect_interface_freq(iface: &str) -> Option<i32> {
+    let output = Command::new("iw").args(["dev", iface, "info"]).output().ok()?;
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    for line in stdout.lines() {
+        let trimmed = line.trim();
+        if trimmed.starts_with("channel ") {
+            if let Some(open) = trimmed.find('(')
+                && let Some(mhz) = trimmed[open + 1..].split_whitespace().next()
+                && let Ok(freq) = mhz.parse::<i32>()
+            {
+                return Some(freq);
+            }
+        }
+    }
+    None
 }
 
 #[cfg(test)]
@@ -304,7 +507,7 @@ mod tests {
 
     #[test]
     fn test_generate_credentials() {
-        let sender = WiFiP2pSender::new("wlan0");
+        let sender = WiFiP2pSender::new("wlp1s0");
         let (ssid, psk) = sender.generate_credentials();
 
         assert!(ssid.starts_with("DIRECT-"));

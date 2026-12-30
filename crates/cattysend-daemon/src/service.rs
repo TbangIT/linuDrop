@@ -38,6 +38,22 @@ pub async fn run_service() -> Result<()> {
     tracing::info!("gRPC 服务器监听于: {:?}", socket_path);
 
     let service = CattySendImpl::new(security);
+    let shared_state = crate::dbus_service::DaemonSharedState {
+        devices: service.devices.clone(),
+        active_task: service.active_task.clone(),
+        scan_task: service.scan_task.clone(),
+        settings: service.settings.clone(),
+        status: Arc::new(Mutex::new(("idle".to_string(), "Idle".to_string(), 0.0))),
+        last_seen: Arc::new(Mutex::new(std::collections::HashMap::new())),
+    };
+
+    let _dbus_conn = match crate::dbus_service::start_dbus_service(shared_state).await {
+        Ok(conn) => Some(conn),
+        Err(e) => {
+            tracing::warn!("Failed to start D-Bus service: {}", e);
+            None
+        }
+    };
 
     Server::builder()
         .add_service(CattySendServiceServer::new(service))
@@ -185,7 +201,7 @@ impl CattySendService for CattySendImpl {
                 }
                 Err(e) => {
                     let _ = tx
-                        .send(Err(Status::internal(format!("扫描器初始化失败: {}", e))))
+                        .send(Err(Status::internal(format!("Scanner init failed: {}", e))))
                         .await;
                 }
             }
@@ -224,7 +240,7 @@ impl CattySendService for CattySendImpl {
             Some(d) => d,
             None => {
                 return Err(Status::not_found(
-                    "未在近期扫描结果中找到该设备，请先尝试扫描",
+                    "Device not found in recent scan; please scan again",
                 ));
             }
         };
@@ -235,9 +251,9 @@ impl CattySendService for CattySendImpl {
         let _security = self.security.clone();
         let settings = self.settings.lock().await;
         let options = SendOptions {
+            wifi_interface: settings.wifi_interface.clone(),
             sender_name: settings.device_name.clone(),
             use_5ghz: settings.supports_5ghz,
-            ..Default::default()
         };
         drop(settings);
 
@@ -279,13 +295,13 @@ impl CattySendService for CattySendImpl {
                 Ok(sender) => {
                     if let Err(e) = sender.send_to_device(&device, files, &callback).await {
                         let _ = tx
-                            .send(Err(Status::internal(format!("发送失败: {}", e))))
+                            .send(Err(Status::internal(format!("Send failed: {}", e))))
                             .await;
                     }
                 }
                 Err(e) => {
                     let _ = tx
-                        .send(Err(Status::internal(format!("初始化发送器失败: {}", e))))
+                        .send(Err(Status::internal(format!("Sender init failed: {}", e))))
                         .await;
                 }
             }
@@ -315,7 +331,9 @@ impl CattySendService for CattySendImpl {
             device_name,
             brand_id: settings.brand_id,
             supports_5ghz: settings.supports_5ghz,
-            ..Default::default()
+            wifi_interface: settings.wifi_interface.clone(),
+            output_dir: settings.download_dir.clone(),
+            auto_accept: settings.auto_accept,
         };
         drop(settings);
 
@@ -368,13 +386,13 @@ impl CattySendService for CattySendImpl {
                 Ok(receiver) => {
                     if let Err(e) = receiver.start(&callback).await {
                         let _ = tx
-                            .send(Err(Status::internal(format!("接收失败: {}", e))))
+                            .send(Err(Status::internal(format!("Receive failed: {}", e))))
                             .await;
                     }
                 }
                 Err(e) => {
                     let _ = tx
-                        .send(Err(Status::internal(format!("初始化接收器失败: {}", e))))
+                        .send(Err(Status::internal(format!("Receiver init failed: {}", e))))
                         .await;
                 }
             }
@@ -412,7 +430,7 @@ impl CattySendService for CattySendImpl {
 
         if req.save_to_disk {
             if let Err(e) = settings.save() {
-                return Err(Status::internal(format!("保存配置失败: {}", e)));
+                return Err(Status::internal(format!("Failed to save settings: {}", e)));
             }
         }
 

@@ -313,7 +313,7 @@ impl App {
         if let Some(device) = device {
             let task = tokio::spawn(async move {
                 let options = SendOptions {
-                    wifi_interface: "wlan0".to_string(), // TODO: Auto-detect or config
+                    wifi_interface: "wlp1s0".to_string(), // TODO: Auto-detect or config
                     use_5ghz: settings.supports_5ghz,
                     sender_name: settings.device_name.clone(),
                 };

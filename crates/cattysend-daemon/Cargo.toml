@@ -4,6 +4,10 @@ version.workspace = true
 edition.workspace = true
 
 [[bin]]
+name = "linudrop-daemon"
+path = "src/main.rs"
+
+[[bin]]
 name = "cattysend-daemon"
 path = "src/main.rs"
 
@@ -25,3 +29,4 @@ tracing-subscriber = { workspace = true }
 tracing-log = "0.2"
 
 hostname = "0.4"
+zbus = { version = "4", default-features = false, features = ["tokio"] }

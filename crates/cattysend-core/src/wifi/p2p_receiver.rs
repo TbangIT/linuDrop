@@ -36,7 +36,7 @@ pub struct P2pReceiverConfig {
 impl Default for P2pReceiverConfig {
     fn default() -> Self {
         Self {
-            main_interface: "wlan0".to_string(),
+            main_interface: "wlp1s0".to_string(),
             p2p_device: None,
             preserve_wifi: true,
         }
@@ -48,6 +48,19 @@ struct ActiveConnection {
     connection_name: String,
     _connection_path: Option<String>,
     used_p2p_mode: bool,
+    used_helper_client: bool,
+    active_iface: String,
+    peer_ip: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct ParsedP2pClientState {
+    pub iface: String,
+    pub ssid: String,
+    pub local_ip: String,
+    pub peer_ip: Option<String>,
+    pub freq: Option<i32>,
+    pub concurrent: bool,
 }
 
 /// WiFi P2P 接收端
@@ -55,6 +68,7 @@ pub struct WiFiP2pReceiver {
     config: P2pReceiverConfig,
     nm_client: Arc<Mutex<Option<NmClient>>>,
     active_connection: Arc<Mutex<Option<ActiveConnection>>>,
+    current_interface: String,
 }
 
 impl WiFiP2pReceiver {
@@ -66,14 +80,17 @@ impl WiFiP2pReceiver {
             },
             nm_client: Arc::new(Mutex::new(None)),
             active_connection: Arc::new(Mutex::new(None)),
+            current_interface: interface.to_string(),
         }
     }
 
     pub fn with_config(config: P2pReceiverConfig) -> Self {
+        let current_interface = config.main_interface.clone();
         Self {
             config,
             nm_client: Arc::new(Mutex::new(None)),
             active_connection: Arc::new(Mutex::new(None)),
+            current_interface,
         }
     }
 
@@ -104,7 +121,30 @@ impl WiFiP2pReceiver {
             info.ssid, self.config.preserve_wifi
         );
 
-        // 尝试使用 NmClient D-Bus
+        // 1. 优先尝试 linudrop-p2p-go client-start 并发虚拟接口 (保持原有 Wi-Fi 连接)
+        if self.config.preserve_wifi
+            && let Some(helper_path) = crate::wifi::find_p2p_helper()
+        {
+            match self.connect_concurrent_helper(info, &helper_path).await {
+                Ok(ip) => {
+                    info!(
+                        "Connected via concurrent virtual station ({}), IP: {}",
+                        self.current_interface, ip
+                    );
+                    return Ok(ip);
+                }
+                Err(e) => {
+                    warn!(
+                        "Concurrent virtual Wi-Fi client failed ({}), falling back to NetworkManager",
+                        e
+                    );
+                }
+            }
+        }
+
+        self.current_interface.clone_from(&self.config.main_interface);
+
+        // 2. 尝试使用 NmClient D-Bus
         match self.connect_nm_dbus(info).await {
             Ok(ip) => {
                 info!("Connected via NetworkManager D-Bus, IP: {}", ip);
@@ -115,8 +155,101 @@ impl WiFiP2pReceiver {
             }
         }
 
-        // 退回到简单的 nmcli 命令
+        // 3. 退回到简单的 nmcli 命令
         self.connect_nmcli_fallback(info).await
+    }
+
+    /// 使用特权助手创建并发虚拟 STA 接口 (linudrop0) 连接发送端热点
+    async fn connect_concurrent_helper(
+        &mut self,
+        info: &P2pInfo,
+        helper_path: &std::path::Path,
+    ) -> anyhow::Result<String> {
+        let ready_path = std::path::Path::new("/run/linudrop-p2p-client/ready");
+        let pre_existing_mtime = std::fs::metadata(ready_path)
+            .and_then(|m| m.modified())
+            .ok();
+
+        let freq_arg = info.freq.unwrap_or(0).to_string();
+        info!(
+            "Starting concurrent P2P client via pkexec ({:?}, iface={}, ssid={}, freq={})...",
+            helper_path, self.config.main_interface, info.ssid, freq_arg
+        );
+
+        let mut child = tokio::process::Command::new("pkexec")
+            .arg(helper_path)
+            .arg("client-start")
+            .arg(&self.config.main_interface)
+            .arg(&info.ssid)
+            .arg(&info.psk)
+            .arg(&freq_arg)
+            .spawn()?;
+
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(25);
+        while tokio::time::Instant::now() < deadline {
+            let is_fresh_ready = if let Ok(meta) = std::fs::metadata(ready_path) {
+                match (pre_existing_mtime, meta.modified().ok()) {
+                    (Some(old), Some(cur)) => cur != old,
+                    (Some(_), None) => false,
+                    (None, _) => true,
+                }
+            } else {
+                false
+            };
+
+            if is_fresh_ready
+                && let Ok(raw) = std::fs::read_to_string("/run/linudrop-p2p-client/state.json")
+                && let Some(parsed) = parse_p2p_client_state_json(&raw, &info.ssid)
+            {
+                tokio::spawn(async move {
+                    let _ = child.wait().await;
+                });
+
+                self.current_interface.clone_from(&parsed.iface);
+                let mut active = self.active_connection.lock().await;
+                *active = Some(ActiveConnection {
+                    connection_name: info.ssid.clone(),
+                    _connection_path: None,
+                    used_p2p_mode: parsed.concurrent,
+                    used_helper_client: true,
+                    active_iface: parsed.iface,
+                    peer_ip: parsed.peer_ip,
+                });
+                return Ok(parsed.local_ip);
+            }
+
+            if let Ok(Some(status)) = child.try_wait() {
+                let err_detail = std::fs::read_to_string("/run/linudrop-p2p-client/error.log")
+                    .ok()
+                    .map(|s| s.trim().to_string())
+                    .filter(|s| !s.is_empty());
+                if let Some(detail) = err_detail {
+                    return Err(anyhow::anyhow!(
+                        "linudrop-p2p-go client-start exited with {}: {}",
+                        status,
+                        detail
+                    ));
+                }
+                return Err(anyhow::anyhow!(
+                    "linudrop-p2p-go client-start exited with {}",
+                    status
+                ));
+            }
+
+            tokio::time::sleep(Duration::from_millis(200)).await;
+        }
+
+        let _ = child.start_kill();
+        let _ = tokio::process::Command::new("pkexec")
+            .arg(helper_path)
+            .arg("client-stop")
+            .arg(&self.config.main_interface)
+            .output()
+            .await;
+
+        Err(anyhow::anyhow!(
+            "Timed out waiting for concurrent P2P client readiness"
+        ))
     }
 
     /// 使用 NmClient D-Bus 连接
@@ -173,6 +306,9 @@ impl WiFiP2pReceiver {
             connection_name: conn_name,
             _connection_path: Some(conn_path.to_string()),
             used_p2p_mode: false,
+            used_helper_client: false,
+            active_iface: self.config.main_interface.clone(),
+            peer_ip: None,
         });
 
         Ok(ip)
@@ -220,6 +356,9 @@ impl WiFiP2pReceiver {
             connection_name: info.ssid.clone(),
             _connection_path: None,
             used_p2p_mode: false,
+            used_helper_client: false,
+            active_iface: self.config.main_interface.clone(),
+            peer_ip: None,
         });
 
         // 等待并获取 IP
@@ -232,8 +371,26 @@ impl WiFiP2pReceiver {
         info!("Disconnecting WiFi P2P connection");
 
         let active = self.active_connection.lock().await.take();
+        self.current_interface.clone_from(&self.config.main_interface);
 
-        if let Some(conn) = active {
+        let used_helper = active
+            .as_ref()
+            .is_some_and(|c| c.used_helper_client);
+
+        if (used_helper || std::path::Path::new("/run/linudrop-p2p-client").exists())
+            && let Some(helper_path) = crate::wifi::find_p2p_helper()
+        {
+            let _ = tokio::process::Command::new("pkexec")
+                .arg(&helper_path)
+                .arg("client-stop")
+                .arg(&self.config.main_interface)
+                .output()
+                .await;
+        }
+
+        if let Some(conn) = active
+            && !conn.used_helper_client
+        {
             // 尝试使用 NM D-Bus 删除
             if let Ok(()) = self.ensure_nm_client().await {
                 let client_guard = self.nm_client.lock().await;
@@ -286,25 +443,92 @@ impl WiFiP2pReceiver {
 
     /// 获取当前使用的接口名
     pub fn active_interface(&self) -> &str {
-        &self.config.main_interface
+        &self.current_interface
+    }
+
+    /// 获取当前活动接口名称（异步安全）
+    pub async fn active_interface_name(&self) -> String {
+        let active = self.active_connection.lock().await;
+        active
+            .as_ref()
+            .map_or_else(|| self.current_interface.clone(), |a| a.active_iface.clone())
+    }
+
+    /// 获取对端（发送端 / P2P-GO）IP 地址（若由并发客户端状态上报）
+    pub async fn peer_ip(&self) -> Option<String> {
+        let active = self.active_connection.lock().await;
+        active.as_ref().and_then(|a| a.peer_ip.clone())
     }
 
     /// 原有 WiFi 是否保持连接
     pub async fn is_dual_connected(&self) -> bool {
         let active = self.active_connection.lock().await;
-        active.as_ref().map(|a| a.used_p2p_mode).unwrap_or(false)
+        active.as_ref().is_some_and(|a| a.used_p2p_mode)
     }
+}
+
+pub(crate) fn parse_p2p_client_state_json(
+    raw: &str,
+    expected_ssid: &str,
+) -> Option<ParsedP2pClientState> {
+    let val = serde_json::from_str::<serde_json::Value>(raw).ok()?;
+    let ssid = val.get("ssid")?.as_str()?;
+    if ssid != expected_ssid {
+        return None;
+    }
+    let local_ip = val
+        .get("local_ip")
+        .and_then(serde_json::Value::as_str)
+        .filter(|s| !s.is_empty())?
+        .to_string();
+    let iface = val
+        .get("iface")
+        .and_then(serde_json::Value::as_str)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("linudrop0")
+        .to_string();
+    let peer_ip = val
+        .get("peer_ip")
+        .and_then(serde_json::Value::as_str)
+        .filter(|s| !s.is_empty())
+        .map(ToString::to_string);
+    let freq = val
+        .get("freq")
+        .and_then(serde_json::Value::as_i64)
+        .and_then(|f| i32::try_from(f).ok());
+    let concurrent = val
+        .get("concurrent")
+        .and_then(serde_json::Value::as_bool)
+        .unwrap_or(true);
+
+    Some(ParsedP2pClientState {
+        iface,
+        ssid: ssid.to_string(),
+        local_ip,
+        peer_ip,
+        freq,
+        concurrent,
+    })
 }
 
 impl Drop for WiFiP2pReceiver {
     fn drop(&mut self) {
-        // 由于 Drop 是同步的，我们只能尝试使用 nmcli 清理
         if let Ok(active) = self.active_connection.try_lock()
             && let Some(conn) = active.as_ref()
         {
-            let _ = Command::new("nmcli")
-                .args(["connection", "delete", &conn.connection_name])
-                .output();
+            if conn.used_helper_client {
+                if let Some(helper_path) = crate::wifi::find_p2p_helper() {
+                    let _ = Command::new("pkexec")
+                        .arg(&helper_path)
+                        .arg("client-stop")
+                        .arg(&self.config.main_interface)
+                        .output();
+                }
+            } else {
+                let _ = Command::new("nmcli")
+                    .args(["connection", "delete", &conn.connection_name])
+                    .output();
+            }
         }
     }
 }

@@ -21,7 +21,7 @@
 //! let devices = scanner.scan(Duration::from_secs(5)).await?;
 //!
 //! // 2. 创建 WiFi P2P 热点并启动传输服务器
-//! let sender = WiFiP2pSender::new("wlan0");
+//! let sender = WiFiP2pSender::new("wlp1s0");
 //! let p2p_info = sender.create_group(8443).await?;
 //!
 //! // 3. 连接到接收端并发送 P2P 信息
@@ -44,7 +44,7 @@
 //! let p2p_event = p2p_rx.recv().await?;
 //!
 //! // 3. 连接到发送端热点
-//! let receiver = WiFiP2pReceiver::new("wlan0");
+//! let receiver = WiFiP2pReceiver::new("wlp1s0");
 //! let ip = receiver.connect(&p2p_event.p2p_info).await?;
 //!
 //! // 4. 接收文件

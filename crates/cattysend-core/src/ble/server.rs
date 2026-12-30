@@ -47,6 +47,39 @@ pub struct P2pReceiveEvent {
     pub sender_public_key: Option<String>,
 }
 
+async fn ensure_bluez_experimental() {
+    let mut experimental_true = false;
+    if let Ok(content) = std::fs::read_to_string("/etc/bluetooth/main.conf") {
+        for line in content.lines() {
+            let line = line.trim();
+            if line.starts_with('#') {
+                continue;
+            }
+            if let Some((k, v)) = line.split_once('=') {
+                if k.trim().eq_ignore_ascii_case("experimental") && v.trim().eq_ignore_ascii_case("true") {
+                    experimental_true = true;
+                    break;
+                }
+            }
+        }
+    }
+
+    let override_exists = std::path::Path::new("/etc/systemd/system/bluetooth.service.d/99-linudrop-ble.conf").exists();
+
+    if experimental_true && override_exists {
+        return;
+    }
+
+    if std::path::Path::new("/usr/local/bin/linudrop-p2p-go").exists() {
+        info!("BlueZ Experimental not active or override missing; invoking linudrop-p2p-go ensure-ble-ready...");
+        let _ = tokio::process::Command::new("pkexec")
+            .args(["/usr/local/bin/linudrop-p2p-go", "ensure-ble-ready"])
+            .status()
+            .await;
+        tokio::time::sleep(std::time::Duration::from_millis(450)).await;
+    }
+}
+
 /// GATT Server 状态
 pub struct GattServerState {
     pub device_info: DeviceInfo,
@@ -156,6 +189,8 @@ impl GattServer {
 
     /// 启动 GATT 服务
     pub async fn start(&self) -> anyhow::Result<GattServerHandle> {
+        ensure_bluez_experimental().await;
+
         debug!("Initializing BLE session...");
         let session = bluer::Session::new().await?;
 
@@ -293,7 +328,7 @@ impl GattServer {
         let mut scan_response_service_data = std::collections::BTreeMap::new();
         scan_response_service_data.insert(name_uuid, name_payload);
 
-        let adv = Advertisement {
+        let mut adv = Advertisement {
             advertisement_type: bluer::adv::Type::Peripheral,
             service_uuids,
             service_data,
@@ -303,6 +338,8 @@ impl GattServer {
             // 不再使用 local_name，因为 CatShare 不读取它
             // local_name: Some(self.device_name.clone()),
             discoverable: Some(true),
+            min_interval: Some(std::time::Duration::from_millis(100)),
+            max_interval: Some(std::time::Duration::from_millis(150)),
             // 关键: secondary_channel: None 强制 Legacy Advertising
             // 不设置辅助信道 = 使用主信道 = Legacy PDUs
             secondary_channel: None,
@@ -313,7 +350,15 @@ impl GattServer {
             "Starting Legacy BLE advertisement: service={}, ident=0x{:04x}, name='{}'",
             ADV_SERVICE_UUID, capability_short, self.device_name
         );
-        let adv_handle = adapter.advertise(adv).await?;
+        let adv_handle = match adapter.advertise(adv.clone()).await {
+            Ok(h) => h,
+            Err(e) => {
+                log::warn!("Fast BLE adv interval rejected ({}), falling back to controller default interval", e);
+                adv.min_interval = None;
+                adv.max_interval = None;
+                adapter.advertise(adv).await?
+            }
+        };
         debug!("Legacy BLE advertisement started successfully");
 
         info!(
@@ -337,6 +382,7 @@ fn process_p2p_write(
     security: Option<&BleSecurityPersistent>,
 ) -> anyhow::Result<P2pReceiveEvent> {
     let json_str = std::str::from_utf8(data)?;
+    info!("Raw incoming P2P JSON: {}", json_str);
     let mut p2p_info: P2pInfo = serde_json::from_str(json_str)?;
 
     let is_encrypted = p2p_info.key.is_some();
@@ -359,9 +405,11 @@ fn process_p2p_write(
     }
 
     info!(
-        "Received P2P info from sender, ssid='{}', port={}, decrypted={}",
+        "Received P2P info from sender, ssid='{}', mac='{}', port={}, cat_share={:?}, decrypted={}",
         p2p_info.ssid,
+        p2p_info.mac,
         p2p_info.port,
+        p2p_info.cat_share,
         is_encrypted && p2p_info.key.is_none()
     );
     trace!("Full P2P info: {:?}", p2p_info);

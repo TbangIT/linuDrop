@@ -27,6 +27,7 @@ impl GattHandler {
             ssid: cipher.decrypt(&encrypted_info.ssid)?,
             psk: cipher.decrypt(&encrypted_info.psk)?,
             mac: cipher.decrypt(&encrypted_info.mac)?,
+            freq: encrypted_info.freq,
             port: encrypted_info.port,
             key: None,
             cat_share: encrypted_info.cat_share,

@@ -15,7 +15,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use async_trait::async_trait;
-use bluer::{Adapter, AdapterEvent, Device, Session};
+use bluer::{Adapter, AdapterEvent, Device, DiscoveryFilter, DiscoveryTransport, Session};
 use futures_util::{StreamExt, pin_mut};
 use log::{debug, info, warn};
 use uuid::Uuid;
@@ -206,6 +206,7 @@ impl BleScanner {
     ) -> anyhow::Result<Vec<DiscoveredDevice>> {
         let adapter = self.init_adapter().await?;
         let mut discovered_map = HashMap::new();
+        let mut seen_addrs: HashSet<bluer::Address> = HashSet::new();
 
         info!(
             "Starting BLE scan for {}s on {}",
@@ -213,16 +214,46 @@ impl BleScanner {
             adapter.name()
         );
 
+        // Evict stale, unpaired, disconnected MTA/CatShare entries from BlueZ's cache
+        // so only devices actively advertising over the air appear in this scan.
+        if let Ok(cached_addrs) = adapter.device_addresses().await {
+            for addr in cached_addrs {
+                if let Ok(dev) = adapter.device(addr) {
+                    let paired = dev.is_paired().await.unwrap_or(true);
+                    let connected = dev.is_connected().await.unwrap_or(true);
+                    if !paired && !connected {
+                        let uuids = dev.uuids().await.ok().flatten().unwrap_or_default();
+                        let sdata = dev.service_data().await.ok().flatten().unwrap_or_default();
+                        let mdata = dev.manufacturer_data().await.ok().flatten().unwrap_or_default();
+                        if self.is_mta_device(&uuids, &sdata, &mdata) {
+                            let _ = adapter.remove_device(addr).await;
+                        }
+                    }
+                }
+            }
+        }
+
         let mut device_events = adapter.discover_devices().await?;
         let timeout_fut = tokio::time::sleep(timeout);
         pin_mut!(timeout_fut);
+        let mut refresh_interval = tokio::time::interval(Duration::from_millis(400));
+        refresh_interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
 
-        // Process incoming events and timeout
+        // Process incoming events, periodic name/metadata refresh, and timeout
         loop {
             tokio::select! {
                 _ = &mut timeout_fut => break,
+                _ = refresh_interval.tick() => {
+                    // Only re-check devices actually seen during THIS scan (avoids stale BlueZ cache MACs)
+                    for &addr in &seen_addrs {
+                        if let Ok(device) = adapter.device(addr) {
+                            self.process_device(&device, &mut discovered_map, callback.as_ref()).await;
+                        }
+                    }
+                }
                 Some(event) = device_events.next() => {
                     if let AdapterEvent::DeviceAdded(addr) = event {
+                        seen_addrs.insert(addr);
                         if let Ok(device) = adapter.device(addr) {
                             self.process_device(&device, &mut discovered_map, callback.as_ref()).await;
                         }
@@ -232,17 +263,11 @@ impl BleScanner {
             }
         }
 
-        // Post-scan: Check any already cached devices we might have missed events for
-        // or that were already present.
-        if let Ok(cached_addrs) = adapter.device_addresses().await {
-            debug!("Checking {} cached devices", cached_addrs.len());
-            for addr in cached_addrs {
-                if !discovered_map.contains_key(&addr) {
-                    if let Ok(device) = adapter.device(addr) {
-                        self.process_device(&device, &mut discovered_map, callback.as_ref())
-                            .await;
-                    }
-                }
+        // Post-scan: only re-check devices seen in this scan (never resurrect dead cached MACs)
+        for &addr in &seen_addrs {
+            if let Ok(device) = adapter.device(addr) {
+                self.process_device(&device, &mut discovered_map, callback.as_ref())
+                    .await;
             }
         }
 
@@ -250,11 +275,67 @@ impl BleScanner {
         Ok(discovered_map.into_values().collect())
     }
 
+    /// Fast targeted BLE scan that exits as soon as a device matching `target` (by sender_id, name, or address) is observed.
+    pub async fn resolve_live_target(
+        &self,
+        target: &DiscoveredDevice,
+        max_wait: Duration,
+    ) -> anyhow::Result<Option<DiscoveredDevice>> {
+        let (tx, mut rx) = tokio::sync::mpsc::channel::<DiscoveredDevice>(8);
+        let target_cmp = target.clone();
+        let cb = Arc::new(ChannelScanCallback::new(tx, |d| d));
+
+        let scan_fut = self.scan(max_wait, Some(cb));
+        tokio::pin!(scan_fut);
+
+        let mut matched_device: Option<DiscoveredDevice> = None;
+
+        loop {
+            tokio::select! {
+                res = &mut scan_fut => {
+                    match res {
+                        Ok(list) => {
+                            if let Some(d) = matched_device.take() {
+                                return Ok(Some(d));
+                            }
+                            // Check if any in final list matches
+                            for d in list {
+                                let id_match = target_cmp.sender_id != "0000" && !target_cmp.sender_id.is_empty() && d.sender_id == target_cmp.sender_id;
+                                let name_match = target_cmp.name != "<unknown>" && !target_cmp.name.is_empty() && d.name == target_cmp.name;
+                                let addr_match = d.address.eq_ignore_ascii_case(&target_cmp.address);
+                                if id_match || name_match || addr_match {
+                                    return Ok(Some(d));
+                                }
+                            }
+                            return Ok(None);
+                        }
+                        Err(e) => return Err(e),
+                    }
+                }
+                Some(d) = rx.recv() => {
+                    let id_match = target_cmp.sender_id != "0000" && !target_cmp.sender_id.is_empty() && d.sender_id == target_cmp.sender_id;
+                    let name_match = target_cmp.name != "<unknown>" && !target_cmp.name.is_empty() && d.name == target_cmp.name;
+                    let addr_match = d.address.eq_ignore_ascii_case(&target_cmp.address);
+                    if id_match || name_match || addr_match {
+                        info!("Resolved live target '{}' -> {} (sender_id: {})", d.name, d.address, d.sender_id);
+                        return Ok(Some(d));
+                    }
+                }
+                else => break,
+            }
+        }
+
+        Ok(matched_device)
+    }
+
     async fn init_adapter(&self) -> bluer::Result<Adapter> {
         let adapter = self.session.default_adapter().await?;
         adapter.set_powered(true).await?;
-        // Ensure discovery filter is reset/set to defaults to catch everything
-        adapter.set_discovery_filter(Default::default()).await?;
+        let filter = DiscoveryFilter {
+            transport: DiscoveryTransport::Le,
+            ..Default::default()
+        };
+        adapter.set_discovery_filter(filter).await?;
         Ok(adapter)
     }
 
@@ -265,18 +346,25 @@ impl BleScanner {
         callback: Option<&Arc<dyn ScanCallback>>,
     ) {
         let addr = device.address();
-        // Skip if already processed
-        if discovered_map.contains_key(&addr) {
-            return;
-        }
 
         match self.parse_device(device).await {
             Ok(Some(dev)) => {
-                debug!("Matched CatShare device: {} ({})", dev.name, addr);
-                if let Some(cb) = callback {
-                    cb.on_device_found(dev.clone()).await;
+                let should_emit = match discovered_map.get(&addr) {
+                    None => true,
+                    Some(prev) => {
+                        (prev.name == "<unknown>" && dev.name != "<unknown>")
+                            || (prev.brand == "Unknown" && dev.brand != "Unknown")
+                            || (prev.sender_id == "0000" && dev.sender_id != "0000")
+                            || (prev.supports_5ghz != dev.supports_5ghz)
+                    }
+                };
+                if should_emit {
+                    debug!("Matched/updated CatShare device: {} ({})", dev.name, addr);
+                    if let Some(cb) = callback {
+                        cb.on_device_found(dev.clone()).await;
+                    }
+                    discovered_map.insert(addr, dev);
                 }
-                discovered_map.insert(addr, dev);
             }
             Ok(None) => { /* Not a target device */ }
             Err(e) => {
@@ -296,16 +384,41 @@ impl BleScanner {
             return Ok(None);
         }
 
-        // 2. Extract Device Name
-        let name = self.resolve_device_name(device, &manuf_data).await?;
+        // 2. Extract Device Name (including OPPO/Realme 0x3334 service data)
+        let mut name = self.resolve_device_name(device, &manuf_data).await?;
+        if name == "<unknown>" {
+            let uuid_3334 = Uuid::from_u128(0x00003334_0000_1000_8000_00805f9b34fb);
+            if let Some(raw_name) = service_data.get(&uuid_3334) {
+                let decoded = String::from_utf8_lossy(raw_name)
+                    .trim_matches(|c: char| c == '\0' || c.is_control())
+                    .trim()
+                    .to_string();
+                if !decoded.is_empty() {
+                    name = decoded;
+                }
+            }
+        }
 
         // 3. Extract Metadata (Sender ID, Brand, etc.)
         let (sender_id, brand_id, supports_5ghz) =
             self.parse_service_metadata(&service_data, &manuf_data);
 
-        let brand = brand_id
+        let mut brand = brand_id
             .map(|id| Brand::from(id).to_string())
             .unwrap_or_else(|| "Unknown".to_string());
+        if brand == "Unknown" {
+            let uuid_3333 = Uuid::from_u128(0x00003333_0000_1000_8000_00805f9b34fb);
+            if let Some(raw_meta) = service_data.get(&uuid_3333) {
+                let s = String::from_utf8_lossy(raw_meta);
+                if s.contains("-r-") {
+                    brand = "realme".to_string();
+                } else if s.contains("-o-") {
+                    brand = "OPPO".to_string();
+                } else if s.contains("-p-") || s.contains("-1+-") {
+                    brand = "OnePlus".to_string();
+                }
+            }
+        }
 
         let rssi = device.rssi().await?;
 
@@ -401,7 +514,24 @@ impl BleScanner {
         let mut brand_id = None;
         let mut supports_5ghz = false;
 
+        let uuid_3333 = Uuid::from_u128(0x00003333_0000_1000_8000_00805f9b34fb);
         for (uuid, data) in service_data {
+            if *uuid == uuid_3333 {
+                let s = String::from_utf8_lossy(data);
+                if let Some((prefix, _rest)) = s.split_once('-') {
+                    if !prefix.is_empty() {
+                        sender_id = prefix.to_string();
+                    }
+                }
+                if s.contains("-r-") {
+                    brand_id = Some(11); // Brand::Realme
+                } else if s.contains("-o-") {
+                    brand_id = Some(10); // Brand::Oppo
+                } else if s.contains("-p-") {
+                    brand_id = Some(41); // Brand::OnePlus
+                }
+                continue;
+            }
             match data.len() {
                 // 27-byte data: typical CatShare payload with ID and partial name
                 27 => {

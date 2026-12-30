@@ -1,0 +1,1868 @@
+#!/usr/bin/env python3
+"""linuDrop Privileged Concurrent Wi-Fi P2P Supervisor.
+
+Invoked via pkexec under /usr/local/bin/linudrop-p2p-go to manage:
+  1. Outbound Autonomous P2P-GO (`start` / `stop`) via isolated standalone wpa_supplicant
+     on unmanaged virtual VIF (`p2p-<base>--go`) with automatic fallback to exclusive mode.
+  2. Inbound Ephemeral Virtual Station `p2p-<base>-cl` (`client-start` / `client-stop`)
+     with isolated standalone wpa_supplicant and DHCP routing so primary Wi-Fi (`wlp1s0`) never drops.
+"""
+
+from __future__ import annotations
+
+import json
+import os
+from pathlib import Path
+import re
+import shutil
+import signal
+import subprocess
+import sys
+import time
+from typing import Any
+
+from gi.repository import GLib, Gio
+
+GO_RUN_DIR = Path("/run/linudrop-p2p-go")
+CLIENT_RUN_DIR = Path("/run/linudrop-p2p-client")
+GO_IP = "192.168.49.1"
+SUPERVISE_TIMEOUT_SEC = 360.0
+
+WPAS_BUS = "fi.w1.wpa_supplicant1"
+WPAS_PATH = "/fi/w1/wpa_supplicant1"
+WPAS_IFACE = "fi.w1.wpa_supplicant1.Interface"
+WPAS_P2P_IFACE = "fi.w1.wpa_supplicant1.Interface.P2PDevice"
+WPAS_GROUP_IFACE = "fi.w1.wpa_supplicant1.Group"
+WPAS_NET_IFACE = "fi.w1.wpa_supplicant1.Network"
+WPAS_BSS_IFACE = "fi.w1.wpa_supplicant1.BSS"
+
+NM_BUS = "org.freedesktop.NetworkManager"
+NM_PATH = "/org/freedesktop/NetworkManager"
+NM_DEV_IFACE = "org.freedesktop.NetworkManager.Device"
+DBUS_PROP_IFACE = "org.freedesktop.DBus.Properties"
+
+STOP_REQUESTED = False
+
+
+def _handle_signal(_signum: int, _frame: Any) -> None:
+    global STOP_REQUESTED
+    STOP_REQUESTED = True
+
+
+def install_signal_handlers() -> None:
+    global STOP_REQUESTED
+    STOP_REQUESTED = False
+    signal.signal(signal.SIGTERM, _handle_signal)
+    signal.signal(signal.SIGINT, _handle_signal)
+
+
+def run_cmd(
+    args: list[str],
+    timeout: float = 10.0,
+    daemon: bool = False,
+) -> subprocess.CompletedProcess[str]:
+    try:
+        if daemon:
+            proc = subprocess.run(
+                args,
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                timeout=timeout,
+                check=False,
+            )
+            return subprocess.CompletedProcess(args, proc.returncode, "", "")
+        return subprocess.run(
+            args,
+            stdin=subprocess.DEVNULL,
+            capture_output=True,
+            text=True,
+            timeout=timeout,
+            check=False,
+        )
+    except subprocess.TimeoutExpired:
+        return subprocess.CompletedProcess(args, 124, "", f"Timed out after {timeout}s")
+    except Exception as exc:
+        return subprocess.CompletedProcess(args, 1, "", str(exc))
+
+
+def ensure_run_dir(run_dir: Path) -> None:
+    run_dir.mkdir(parents=True, exist_ok=True)
+    os.chmod(run_dir, 0o755)
+
+
+def write_text_file(path: Path, content: str, mode: int = 0o644) -> None:
+    ensure_run_dir(path.parent)
+    path.write_text(content, encoding="utf-8")
+    os.chmod(path, mode)
+
+
+def atomic_write_json(path: Path, payload: dict[str, Any], mode: int = 0o644) -> None:
+    ensure_run_dir(path.parent)
+    tmp_path = path.with_name(f"{path.name}.tmp")
+    tmp_path.write_text(json.dumps(payload, indent=2) + "\n", encoding="utf-8")
+    os.chmod(tmp_path, mode)
+    os.replace(tmp_path, path)
+
+
+def touch_file(path: Path, mode: int = 0o644) -> None:
+    ensure_run_dir(path.parent)
+    path.touch(exist_ok=True)
+    os.chmod(path, mode)
+
+
+def pid_is_alive(pid: int) -> bool:
+    if pid <= 1:
+        return False
+    try:
+        os.kill(pid, 0)
+        return True
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+
+
+def stop_pidfile(pidfile: Path, wait_sec: float = 5.0) -> None:
+    if not pidfile.exists():
+        return
+    try:
+        pid = int(pidfile.read_text(encoding="utf-8").strip())
+    except Exception:
+        return
+    if pid <= 1 or pid == os.getpid() or not pid_is_alive(pid):
+        return
+    try:
+        os.kill(pid, signal.SIGTERM)
+    except Exception:
+        return
+    deadline = time.monotonic() + wait_sec
+    while time.monotonic() < deadline:
+        if not pid_is_alive(pid):
+            return
+        time.sleep(0.15)
+    if pid_is_alive(pid):
+        try:
+            os.kill(pid, signal.SIGKILL)
+        except Exception:
+            pass
+
+
+# ---------------------------------------------------------------------------
+# VIF Naming Helpers
+# ---------------------------------------------------------------------------
+
+
+def go_vif_name(base_iface: str) -> str:
+    return f"p2p-{base_iface[:8]}-go"
+
+
+def client_vif_name(base_iface: str) -> str:
+    return f"p2p-{base_iface[:8]}-cl"
+
+
+# ---------------------------------------------------------------------------
+# D-Bus Helpers
+# ---------------------------------------------------------------------------
+
+
+def get_system_bus() -> Gio.DBusConnection | None:
+    try:
+        return Gio.bus_get_sync(Gio.BusType.SYSTEM, None)
+    except Exception:
+        return None
+
+
+def dbus_call(
+    bus: Gio.DBusConnection | None,
+    dest: str,
+    path: str,
+    iface: str,
+    method: str,
+    params: GLib.Variant | None = None,
+    reply_type: str | None = None,
+    timeout_ms: int = 5000,
+) -> GLib.Variant:
+    if bus is None:
+        raise RuntimeError("System D-Bus connection unavailable")
+    vtype = GLib.VariantType.new(reply_type) if reply_type else None
+    return bus.call_sync(
+        dest,
+        path,
+        iface,
+        method,
+        params,
+        vtype,
+        Gio.DBusCallFlags.NONE,
+        timeout_ms,
+        None,
+    )
+
+
+def dbus_get_prop(
+    bus: Gio.DBusConnection | None,
+    dest: str,
+    path: str,
+    iface: str,
+    prop: str,
+) -> Any:
+    if bus is None or not path or path == "/":
+        return None
+    try:
+        res = dbus_call(
+            bus,
+            dest,
+            path,
+            DBUS_PROP_IFACE,
+            "Get",
+            GLib.Variant("(ss)", (iface, prop)),
+            "(v)",
+        )
+        return res.get_child_value(0).get_variant().unpack()
+    except Exception:
+        return None
+
+
+def dbus_set_prop(
+    bus: Gio.DBusConnection | None,
+    dest: str,
+    path: str,
+    iface: str,
+    prop: str,
+    value: GLib.Variant,
+) -> bool:
+    if bus is None or not path or path == "/":
+        return False
+    try:
+        dbus_call(
+            bus,
+            dest,
+            path,
+            DBUS_PROP_IFACE,
+            "Set",
+            GLib.Variant("(ssv)", (iface, prop, value)),
+            None,
+        )
+        return True
+    except Exception:
+        return False
+
+
+def nm_set_unmanaged(
+    bus: Gio.DBusConnection | None,
+    ifname: str,
+    retries: int = 5,
+    interval: float = 0.15,
+) -> None:
+    if bus is not None:
+        for _ in range(retries):
+            try:
+                res = dbus_call(
+                    bus,
+                    NM_BUS,
+                    NM_PATH,
+                    NM_BUS,
+                    "GetDeviceByIpIface",
+                    GLib.Variant("(s)", (ifname,)),
+                    "(o)",
+                    timeout_ms=2000,
+                )
+                dev_path = res.unpack()[0]
+                if dbus_set_prop(
+                    bus,
+                    NM_BUS,
+                    dev_path,
+                    NM_DEV_IFACE,
+                    "Managed",
+                    GLib.Variant("b", False),
+                ):
+                    break
+            except Exception:
+                pass
+            time.sleep(interval)
+    run_cmd(["nmcli", "device", "set", ifname, "managed", "no"], timeout=3.0)
+
+
+def wpas_get_interface(bus: Gio.DBusConnection | None, ifname: str) -> str | None:
+    if bus is None:
+        return None
+    try:
+        res = dbus_call(
+            bus,
+            WPAS_BUS,
+            WPAS_PATH,
+            WPAS_BUS,
+            "GetInterface",
+            GLib.Variant("(s)", (ifname,)),
+            "(o)",
+        )
+        return res.unpack()[0]
+    except Exception:
+        return None
+
+
+# ---------------------------------------------------------------------------
+# Wi-Fi / iw / sysfs Inspection
+# ---------------------------------------------------------------------------
+
+
+def get_phy_name(base_iface: str) -> str:
+    sysfs_phy = Path(f"/sys/class/net/{base_iface}/phy80211/name")
+    try:
+        if sysfs_phy.exists():
+            name = sysfs_phy.read_text(encoding="utf-8").strip()
+            if name:
+                return name
+    except Exception:
+        pass
+    info = run_cmd(["iw", "dev", base_iface, "info"], timeout=3.0).stdout
+    m = re.search(r"\bwiphy\s+(\d+)\b", info)
+    if m:
+        return f"phy{m.group(1)}"
+    return "phy0"
+
+
+def get_iface_freq(ifname: str) -> int | None:
+    info = run_cmd(["iw", "dev", ifname, "info"], timeout=3.0).stdout
+    m = re.search(r"channel\s+\d+\s+\((\d+)(?:\.\d+)?\s+MHz\)", info)
+    return int(m.group(1)) if m else None
+
+
+def get_iface_ssid(ifname: str) -> str:
+    info = run_cmd(["iw", "dev", ifname, "info"], timeout=3.0).stdout
+    for line in info.splitlines():
+        m = re.match(r"^\s*ssid\s+(.+?)\s*$", line)
+        if m:
+            return m.group(1)
+    return ""
+
+
+def parse_phy_caps(phy: str) -> tuple[int, set[int]]:
+    out = run_cmd(["iw", "phy", phy, "info"], timeout=5.0).stdout
+    allowed_freqs: set[int] = set()
+    for line in out.splitlines():
+        m = re.match(r"^\s*\*\s+(\d+)(?:\.\d+)?\s+MHz\b(.*)$", line)
+        if not m:
+            continue
+        freq = int(m.group(1))
+        flags = m.group(2).lower()
+        if any(
+            bad in flags
+            for bad in ("disabled", "no ir", "no-ir", "passive scan", "radar")
+        ):
+            continue
+        allowed_freqs.add(freq)
+
+    max_channels = 2
+    in_combos = False
+    combo_entries: list[str] = []
+    for line in out.splitlines():
+        if "valid interface combinations:" in line:
+            in_combos = True
+            continue
+        if in_combos:
+            if line.startswith("\t\t * ") or re.match(r"^\s+\*\s+", line):
+                combo_entries.append(line.strip())
+            elif combo_entries and (line.startswith("\t\t   ") or line.startswith("\t\t\t")):
+                combo_entries[-1] += " " + line.strip()
+            elif line.startswith("\t") and not line.startswith("\t\t"):
+                in_combos = False
+
+    for entry in combo_entries:
+        if "AP" in entry or "P2P-GO" in entry:
+            m = re.search(r"#channels\s*<=\s*(\d+)", entry)
+            if m and int(m.group(1)) <= 1:
+                max_channels = 1
+                break
+
+    return max_channels, allowed_freqs
+
+
+def prepare_non_dfs_sta_environment(
+    bus: Gio.DBusConnection | None,
+    base_iface: str,
+    max_channels: int,
+    allowed_freqs: set[int],
+) -> int | None:
+    sta_freq = get_iface_freq(base_iface)
+    if (
+        sta_freq is None
+        or not allowed_freqs
+        or sta_freq in allowed_freqs
+        or max_channels > 1
+        or bus is None
+    ):
+        return sta_freq
+
+    base_wpa_path = wpas_get_interface(bus, base_iface)
+    if not base_wpa_path:
+        return sta_freq
+
+    cur_bss_path = dbus_get_prop(bus, WPAS_BUS, base_wpa_path, WPAS_IFACE, "CurrentBSS")
+    cur_net_path = dbus_get_prop(bus, WPAS_BUS, base_wpa_path, WPAS_IFACE, "CurrentNetwork")
+    if not cur_bss_path or cur_bss_path == "/" or not cur_net_path or cur_net_path == "/":
+        return sta_freq
+
+    raw_ssid = dbus_get_prop(bus, WPAS_BUS, cur_bss_path, WPAS_BSS_IFACE, "SSID")
+    target_ssid_bytes = (
+        bytes(raw_ssid) if isinstance(raw_ssid, (list, bytes, bytearray)) else b""
+    )
+    if not target_ssid_bytes:
+        return sta_freq
+
+    def scan_matching_non_dfs_bsses() -> list[tuple[int, int, int, str]]:
+        bss_paths = dbus_get_prop(bus, WPAS_BUS, base_wpa_path, WPAS_IFACE, "BSSs") or []
+        matches: list[tuple[int, int, int, str]] = []
+        for bp in bss_paths:
+            b_ssid = dbus_get_prop(bus, WPAS_BUS, bp, WPAS_BSS_IFACE, "SSID")
+            b_bssid = dbus_get_prop(bus, WPAS_BUS, bp, WPAS_BSS_IFACE, "BSSID")
+            b_freq = dbus_get_prop(bus, WPAS_BUS, bp, WPAS_BSS_IFACE, "Frequency")
+            b_sig = dbus_get_prop(bus, WPAS_BUS, bp, WPAS_BSS_IFACE, "Signal")
+
+            if (
+                isinstance(b_ssid, (list, bytes, bytearray))
+                and bytes(b_ssid) == target_ssid_bytes
+                and isinstance(b_freq, int)
+                and b_freq in allowed_freqs
+                and isinstance(b_bssid, (list, bytes, bytearray))
+                and len(b_bssid) == 6
+            ):
+                bssid_str = ":".join(f"{b:02x}" for b in b_bssid)
+                sig = int(b_sig) if isinstance(b_sig, int) else -80
+                if sig < -78:
+                    continue
+                tier = 2 if (b_freq >= 5000 and sig >= -72) else 1
+                matches.append((tier, sig, b_freq, bssid_str))
+        matches.sort(key=lambda m: (m[0], m[1]), reverse=True)
+        return matches
+
+    matches = scan_matching_non_dfs_bsses()
+    if not matches:
+        try:
+            dbus_call(
+                bus,
+                WPAS_BUS,
+                base_wpa_path,
+                WPAS_IFACE,
+                "Scan",
+                GLib.Variant("(a{sv})", ({"Type": GLib.Variant("s", "active")},)),
+            )
+        except Exception:
+            pass
+        time.sleep(2.2)
+        matches = scan_matching_non_dfs_bsses()
+
+    if matches:
+        _tier, _sig, target_freq, target_bssid = matches[0]
+        atomic_write_json(
+            GO_RUN_DIR / "roam_pin.json",
+            {
+                "base_iface": base_iface,
+                "net_path": cur_net_path,
+                "target_bssid": target_bssid,
+            },
+            0o644,
+        )
+        dbus_set_prop(
+            bus,
+            WPAS_BUS,
+            cur_net_path,
+            WPAS_NET_IFACE,
+            "Properties",
+            GLib.Variant("a{sv}", {"bssid": GLib.Variant("s", target_bssid)}),
+        )
+        try:
+            dbus_call(bus, WPAS_BUS, base_wpa_path, WPAS_IFACE, "Disconnect")
+            time.sleep(0.08)
+        except Exception:
+            pass
+        try:
+            dbus_call(
+                bus,
+                WPAS_BUS,
+                base_wpa_path,
+                WPAS_IFACE,
+                "SelectNetwork",
+                GLib.Variant("(o)", (cur_net_path,)),
+            )
+        except Exception:
+            pass
+        try:
+            dbus_call(bus, WPAS_BUS, base_wpa_path, WPAS_IFACE, "Reassociate")
+        except Exception:
+            pass
+
+        roam_deadline = time.monotonic() + 4.0
+        while time.monotonic() < roam_deadline:
+            new_f = get_iface_freq(base_iface)
+            if new_f is not None and new_f in allowed_freqs:
+                return new_f
+            time.sleep(0.15)
+
+        dbus_set_prop(
+            bus,
+            WPAS_BUS,
+            cur_net_path,
+            WPAS_NET_IFACE,
+            "Properties",
+            GLib.Variant("a{sv}", {"bssid": GLib.Variant("s", "any")}),
+        )
+        (GO_RUN_DIR / "roam_pin.json").unlink(missing_ok=True)
+        try:
+            dbus_call(
+                bus,
+                WPAS_BUS,
+                base_wpa_path,
+                WPAS_IFACE,
+                "SelectNetwork",
+                GLib.Variant("(o)", (cur_net_path,)),
+            )
+        except Exception:
+            pass
+        try:
+            dbus_call(bus, WPAS_BUS, base_wpa_path, WPAS_IFACE, "Reassociate")
+        except Exception:
+            pass
+        fallback_deadline = time.monotonic() + 2.0
+        while time.monotonic() < fallback_deadline:
+            if get_iface_freq(base_iface) is not None:
+                break
+            time.sleep(0.15)
+
+    return get_iface_freq(base_iface)
+
+
+def unpin_roamed_bssid(bus: Gio.DBusConnection | None) -> None:
+    pin_file = GO_RUN_DIR / "roam_pin.json"
+    if pin_file.exists() and bus is not None:
+        try:
+            data = json.loads(pin_file.read_text(encoding="utf-8"))
+            net_path = data.get("net_path", "")
+            if net_path:
+                dbus_set_prop(
+                    bus,
+                    WPAS_BUS,
+                    net_path,
+                    WPAS_NET_IFACE,
+                    "Properties",
+                    GLib.Variant("a{sv}", {"bssid": GLib.Variant("s", "any")}),
+                )
+        except Exception:
+            pass
+        try:
+            pin_file.unlink(missing_ok=True)
+        except Exception:
+            pass
+
+
+def build_candidate_freqs(
+    base_iface: str,
+    band_or_freq: str,
+    bus: Gio.DBusConnection | None = None,
+) -> tuple[str, list[int], list[int]]:
+    phy = get_phy_name(base_iface)
+    max_channels, allowed_freqs = parse_phy_caps(phy)
+    sta_freq = prepare_non_dfs_sta_environment(bus, base_iface, max_channels, allowed_freqs)
+
+    spec = (band_or_freq or "5g").strip().lower()
+    if spec.isdigit():
+        raw_defaults = [int(spec), 2437]
+    elif spec.startswith("5"):
+        raw_defaults = [5180, 5200, 5220, 5745, 2437]
+    else:
+        raw_defaults = [2437, 2412, 2462]
+
+    band_defaults: list[int] = []
+    for f in raw_defaults:
+        if (not allowed_freqs or f in allowed_freqs) and f > 0 and f not in band_defaults:
+            band_defaults.append(f)
+    if not band_defaults:
+        band_defaults = [2437]
+
+    exclusive_candidates = band_defaults
+    concurrent_candidates: list[int] = []
+
+    if max_channels == 1 and sta_freq is not None:
+        if not allowed_freqs or sta_freq in allowed_freqs:
+            concurrent_candidates = [sta_freq]
+        else:
+            concurrent_candidates = []
+    else:
+        raw_concurrent = ([sta_freq] if (sta_freq and (not allowed_freqs or sta_freq in allowed_freqs)) else []) + band_defaults
+        for f in raw_concurrent:
+            if f > 0 and f not in concurrent_candidates:
+                concurrent_candidates.append(f)
+
+    return phy, concurrent_candidates, exclusive_candidates
+
+
+def parse_iw_dev_blocks() -> list[dict[str, str]]:
+    out = run_cmd(["iw", "dev"], timeout=3.0).stdout
+    blocks: list[dict[str, str]] = []
+    current_phy = ""
+    current_block: dict[str, str] | None = None
+
+    for line in out.splitlines():
+        if not line.strip():
+            continue
+        if not line[0].isspace():
+            current_phy = line.strip().replace("#", "")
+            current_block = None
+            continue
+        stripped = line.strip()
+        if line.startswith("\t") and not line.startswith("\t\t"):
+            current_block = {"phy": current_phy, "header": stripped}
+            if stripped.startswith("Interface "):
+                current_block["ifname"] = stripped.split("Interface ", 1)[1].strip()
+            blocks.append(current_block)
+        elif current_block is not None:
+            parts = stripped.split(None, 1)
+            if len(parts) == 2 and parts[0] in ("addr", "type", "ssid", "wdev", "ifindex"):
+                current_block[parts[0]] = parts[1].strip()
+
+    return blocks
+
+
+def list_p2p_ifaces(base_iface: str | None = None) -> list[str]:
+    prefix = f"p2p-{base_iface[:8]}-" if base_iface else "p2p-"
+    result: list[str] = []
+    for blk in parse_iw_dev_blocks():
+        ifname = blk.get("ifname", "")
+        if ifname.startswith(prefix) and ifname not in result:
+            result.append(ifname)
+    return result
+
+
+def get_p2p_device_mac(phy: str, fallback_iface: str) -> str:
+    norm_phy = phy.replace("#", "")
+    blocks = parse_iw_dev_blocks()
+    for match_any in (False, True):
+        for blk in blocks:
+            if (match_any or blk.get("phy") == norm_phy) and blk.get("type") == "P2P-device":
+                addr = blk.get("addr", "").strip()
+                if addr:
+                    return addr.upper()
+    try:
+        sysfs_addr = Path(f"/sys/class/net/{fallback_iface}/address")
+        if sysfs_addr.exists():
+            addr = sysfs_addr.read_text(encoding="utf-8").strip()
+            if addr:
+                return addr.upper()
+    except Exception:
+        pass
+    for blk in blocks:
+        if blk.get("ifname") == fallback_iface and blk.get("addr"):
+            return blk["addr"].upper()
+    return "00:00:00:00:00:00"
+
+
+def compute_virtual_sta_mac(base_iface: str, offset: int = 0x11, phy: str | None = None) -> str:
+    phy_name = (phy or get_phy_name(base_iface)).replace("#", "")
+    addresses_file = Path(f"/sys/class/ieee80211/{phy_name}/addresses")
+
+    used_macs = set()
+    for blk in parse_iw_dev_blocks():
+        if blk.get("addr"):
+            used_macs.add(blk["addr"].lower())
+    for net_addr_file in Path("/sys/class/net").glob("*/address"):
+        try:
+            m = net_addr_file.read_text(encoding="utf-8").strip().lower()
+            if m:
+                used_macs.add(m)
+        except Exception:
+            pass
+
+    if addresses_file.exists():
+        try:
+            raw_addrs = addresses_file.read_text(encoding="utf-8").splitlines()
+            addrs = [a.strip().lower() for a in raw_addrs if a.strip()]
+            if addrs:
+                candidates = addrs[1:] if len(addrs) > 1 else addrs
+                if offset >= 0x20 and len(candidates) > 1:
+                    candidates = candidates[1:]
+                for cand in candidates:
+                    if cand not in used_macs:
+                        return cand.upper()
+                for cand in addrs:
+                    if cand not in used_macs:
+                        return cand.upper()
+                return addrs[0].upper()
+        except Exception:
+            pass
+
+    mac_source_file = Path(f"/sys/class/ieee80211/{phy_name}/macaddress")
+    if not mac_source_file.exists():
+        mac_source_file = Path(f"/sys/class/net/{base_iface}/address")
+
+    try:
+        raw = mac_source_file.read_text(encoding="utf-8").strip()
+    except Exception:
+        raw = Path(f"/sys/class/net/{base_iface}/address").read_text(encoding="utf-8").strip()
+
+    octets = [int(part, 16) for part in raw.split(":")]
+    if len(octets) != 6:
+        raise ValueError(f"Invalid MAC address: {raw}")
+
+    octets[0] = (octets[0] | 0x02) & 0xFE
+    if offset >= 0x20:
+        octets[5] = (octets[5] + 0x23) & 0xFF
+    else:
+        octets[5] = (octets[5] + 0x11) & 0xFF
+
+    for _ in range(255):
+        candidate = ":".join(f"{b:02x}" for b in octets)
+        if candidate.lower() not in used_macs:
+            return candidate.upper()
+        octets[5] = (octets[5] + 1) & 0xFF
+    return ":".join(f"{b:02x}" for b in octets).upper()
+
+
+# ---------------------------------------------------------------------------
+# Outbound P2P-GO (`start` / `stop`)
+# ---------------------------------------------------------------------------
+
+
+def detect_saved_go_context(default_base_iface: str | None) -> tuple[str, bool, str]:
+    base_iface = default_base_iface or ""
+    concurrent = True
+    p2p_if = ""
+
+    state_file = GO_RUN_DIR / "state.json"
+    if state_file.exists():
+        try:
+            data = json.loads(state_file.read_text(encoding="utf-8"))
+            base_iface = base_iface or str(data.get("base_iface", ""))
+            concurrent = bool(data.get("concurrent", True))
+            p2p_if = str(data.get("iface", ""))
+        except Exception:
+            pass
+
+    if (GO_RUN_DIR / "exclusive_mode").exists():
+        concurrent = False
+
+    if not base_iface:
+        for pif in list_p2p_ifaces(None):
+            m = re.match(r"^p2p-(.+)-\d+$", pif)
+            if m:
+                base_iface = m.group(1)
+                break
+    if not base_iface:
+        base_iface = "wlp1s0"
+
+    return base_iface, concurrent, p2p_if
+
+
+def cleanup_go(
+    base_iface: str | None = None,
+    preserve_error_log: bool = False,
+) -> None:
+    resolved_base, concurrent, recorded_p2p_if = detect_saved_go_context(base_iface)
+    go_vif = go_vif_name(resolved_base)
+
+    wpa_ctrl = GO_RUN_DIR / "wpa_ctrl"
+    target_pif = recorded_p2p_if or go_vif
+    if wpa_ctrl.is_dir():
+        run_cmd(
+            [
+                "wpa_cli",
+                "-p",
+                str(wpa_ctrl),
+                "-i",
+                target_pif,
+                "p2p_group_remove",
+                target_pif,
+            ],
+            timeout=3.0,
+        )
+        time.sleep(0.25)
+
+    stop_pidfile(GO_RUN_DIR / "wpa.pid", wait_sec=2.0)
+    run_cmd(["pkill", "-f", str(GO_RUN_DIR / "wpa.conf")], timeout=2.0)
+    stop_pidfile(GO_RUN_DIR / "dnsmasq.pid", wait_sec=2.0)
+
+    targets = set(list_p2p_ifaces(resolved_base))
+    targets.add(go_vif)
+    if recorded_p2p_if:
+        targets.add(recorded_p2p_if)
+
+    for pif in targets:
+        run_cmd(["firewall-cmd", "--zone=trusted", f"--remove-interface={pif}"], timeout=4.0)
+        run_cmd(["ip", "link", "set", pif, "down"], timeout=2.0)
+        run_cmd(["iw", "dev", pif, "del"], timeout=2.0)
+
+    if not concurrent:
+        run_cmd(
+            ["firewall-cmd", "--zone=trusted", f"--remove-interface={resolved_base}"],
+            timeout=4.0,
+        )
+        run_cmd(["ip", "addr", "flush", "dev", resolved_base], timeout=3.0)
+        run_cmd(["ip", "link", "set", resolved_base, "down"], timeout=3.0)
+        run_cmd(["iw", "dev", resolved_base, "set", "type", "managed"], timeout=3.0)
+        run_cmd(["ip", "link", "set", resolved_base, "up"], timeout=3.0)
+        run_cmd(["systemctl", "restart", "wpa_supplicant"], timeout=8.0)
+        time.sleep(0.8)
+        run_cmd(["nmcli", "device", "set", resolved_base, "managed", "yes"], timeout=4.0)
+        run_cmd(["nmcli", "radio", "wifi", "on"], timeout=4.0)
+        run_cmd(["nmcli", "device", "connect", resolved_base], timeout=8.0)
+
+    unpin_roamed_bssid(get_system_bus())
+
+    if GO_RUN_DIR.exists():
+        if preserve_error_log and (GO_RUN_DIR / "error.log").exists():
+            for child in GO_RUN_DIR.iterdir():
+                if child.name != "error.log":
+                    if child.is_dir():
+                        shutil.rmtree(child, ignore_errors=True)
+                    else:
+                        child.unlink(missing_ok=True)
+        else:
+            shutil.rmtree(GO_RUN_DIR, ignore_errors=True)
+
+
+def configure_go_networking(p2p_if: str) -> None:
+    res = run_cmd(["ip", "addr", "replace", f"{GO_IP}/24", "dev", p2p_if], timeout=4.0)
+    if res.returncode != 0:
+        raise RuntimeError(f"Failed to assign {GO_IP}/24 to {p2p_if}: {res.stderr.strip()}")
+
+    res = run_cmd(["ip", "link", "set", p2p_if, "up"], timeout=4.0)
+    if res.returncode != 0:
+        raise RuntimeError(f"Failed to bring {p2p_if} up: {res.stderr.strip()}")
+
+    run_cmd(["sysctl", "-w", f"net.ipv4.conf.{p2p_if}.rp_filter=2"], timeout=3.0)
+    run_cmd(["firewall-cmd", "--zone=trusted", f"--add-interface={p2p_if}"], timeout=5.0)
+
+    stop_pidfile(GO_RUN_DIR / "dnsmasq.pid", wait_sec=1.0)
+    dns_res = run_cmd(
+        [
+            "dnsmasq",
+            f"--interface={p2p_if}",
+            "--bind-interfaces",
+            "--except-interface=lo",
+            "--dhcp-range=192.168.49.2,192.168.49.20,12h",
+            "--port=0",
+            f"--dhcp-leasefile={GO_RUN_DIR / 'dnsmasq.leases'}",
+            f"--pid-file={GO_RUN_DIR / 'dnsmasq.pid'}",
+        ],
+        timeout=5.0,
+        daemon=True,
+    )
+    if dns_res.returncode != 0:
+        raise RuntimeError(f"Failed to start dnsmasq on {p2p_if} (exit {dns_res.returncode})")
+
+
+def start_concurrent_go(
+    bus: Gio.DBusConnection,
+    base_iface: str,
+    phy: str,
+    candidates: list[int],
+) -> tuple[dict[str, Any], str, bool]:
+    go_vif = go_vif_name(base_iface)
+
+    p2p_dev_if = f"p2p-dev-{base_iface}"
+    nm_set_unmanaged(bus, p2p_dev_if, retries=2, interval=0.1)
+    if bus is not None:
+        try:
+            p2p_wpa_path = wpas_get_interface(bus, p2p_dev_if)
+            if p2p_wpa_path:
+                dbus_call(
+                    bus,
+                    WPAS_BUS,
+                    WPAS_PATH,
+                    WPAS_BUS,
+                    "RemoveInterface",
+                    GLib.Variant("(o)", (p2p_wpa_path,)),
+                )
+        except Exception:
+            pass
+
+    norm_phy = phy.replace("#", "")
+    for blk in parse_iw_dev_blocks():
+        if (not norm_phy or blk.get("phy") == norm_phy) and blk.get("type") == "P2P-device":
+            wdev_hex = blk.get("wdev", "").strip()
+            if wdev_hex:
+                run_cmd(["iw", "wdev", wdev_hex, "del"], timeout=2.0)
+
+    run_cmd(["iw", "dev", go_vif, "del"], timeout=2.0)
+    virt_mac = compute_virtual_sta_mac(base_iface, offset=0x11, phy=phy)
+
+    add_res = run_cmd(
+        [
+            "iw",
+            "phy",
+            phy,
+            "interface",
+            "add",
+            go_vif,
+            "type",
+            "managed",
+            "addr",
+            virt_mac,
+        ],
+        timeout=4.0,
+    )
+    if add_res.returncode != 0:
+        raise RuntimeError(f"Hardware rejected virtual GO {go_vif} on {phy}: {add_res.stderr.strip()}")
+
+    nm_set_unmanaged(bus, go_vif, retries=3, interval=0.1)
+    up_res = run_cmd(["ip", "link", "set", go_vif, "up"], timeout=4.0)
+    if up_res.returncode != 0:
+        raise RuntimeError(f"Failed to bring {go_vif} up: {up_res.stderr.strip()}")
+
+    wpa_ctrl = GO_RUN_DIR / "wpa_ctrl"
+    wpa_ctrl.mkdir(parents=True, exist_ok=True)
+    os.chmod(wpa_ctrl, 0o700)
+
+    wpa_conf = GO_RUN_DIR / "wpa.conf"
+    wpa_log = GO_RUN_DIR / "wpa.log"
+    wpa_pid = GO_RUN_DIR / "wpa.pid"
+
+    touch_file(wpa_log, 0o644)
+
+    write_text_file(
+        wpa_conf,
+        (
+            f"ctrl_interface={wpa_ctrl}\n"
+            "device_name=linuDrop\n"
+            "device_type=1-0050F204-1\n"
+            "p2p_go_intent=15\n"
+            "p2p_no_group_iface=1\n"
+            "p2p_listen_reg_class=81\n"
+            "p2p_listen_channel=6\n"
+            "p2p_ssid_postfix=-linuDrop\n"
+        ),
+        mode=0o600,
+    )
+
+    wpa_res = run_cmd(
+        [
+            "wpa_supplicant",
+            "-B",
+            "-K",
+            "-i",
+            go_vif,
+            "-c",
+            str(wpa_conf),
+            "-f",
+            str(wpa_log),
+            "-P",
+            str(wpa_pid),
+        ],
+        timeout=5.0,
+        daemon=True,
+    )
+    if wpa_res.returncode != 0:
+        raise RuntimeError(f"Standalone wpa_supplicant failed to launch on {go_vif}")
+
+    ping_deadline = time.monotonic() + 2.5
+    pinged = False
+    while time.monotonic() < ping_deadline:
+        ping_res = run_cmd(["wpa_cli", "-p", str(wpa_ctrl), "-i", go_vif, "ping"], timeout=2.0)
+        if "PONG" in ping_res.stdout:
+            pinged = True
+            break
+        time.sleep(0.15)
+    if not pinged:
+        raise RuntimeError(f"wpa_supplicant on {go_vif} failed to respond to ping")
+
+    errors: list[str] = []
+    for freq in candidates:
+        p2p_dev_sub = f"p2p-dev-{go_vif}"
+        ctrl_if = p2p_dev_sub if (wpa_ctrl / p2p_dev_sub).exists() else go_vif
+        ifaces_out = run_cmd(["wpa_cli", "-p", str(wpa_ctrl), "interface"], timeout=2.0).stdout
+        if p2p_dev_sub in ifaces_out:
+            ctrl_if = p2p_dev_sub
+
+        run_cmd(
+            [
+                "wpa_cli",
+                "-p",
+                str(wpa_ctrl),
+                "-i",
+                ctrl_if,
+                "p2p_group_add",
+                f"freq={freq}",
+            ],
+            timeout=4.0,
+        )
+
+        completed = False
+        ssid = ""
+        psk = ""
+        kv: dict[str, str] = {}
+        deadline = time.monotonic() + 3.5
+        while time.monotonic() < deadline:
+            status_out = run_cmd(
+                ["wpa_cli", "-p", str(wpa_ctrl), "-i", go_vif, "status"], timeout=2.0
+            ).stdout
+            kv = {}
+            for line in status_out.splitlines():
+                if "=" in line:
+                    k, v = line.split("=", 1)
+                    kv[k.strip()] = v.strip()
+            if kv.get("wpa_state") == "COMPLETED" and kv.get("ssid"):
+                completed = True
+                break
+            time.sleep(0.2)
+
+        if not completed:
+            run_cmd(["wpa_cli", "-p", str(wpa_ctrl), "-i", ctrl_if, "p2p_group_remove", go_vif], timeout=2.0)
+            errors.append(f"{freq}MHz timed out waiting for COMPLETED state")
+            continue
+
+        ssid = kv.get("ssid", "")
+        psk_lines = [
+            ln.strip()
+            for ln in run_cmd(
+                ["wpa_cli", "-p", str(wpa_ctrl), "-i", go_vif, "p2p_get_passphrase"],
+                timeout=2.0,
+            ).stdout.splitlines()
+            if ln.strip()
+        ]
+        psk = psk_lines[-1] if psk_lines and psk_lines[-1] != "FAIL" else ""
+        if (not psk or psk == "FAIL") and wpa_log.exists():
+            matches = re.findall(
+                r'passphrase="([^"]+)"', wpa_log.read_text(encoding="utf-8", errors="ignore")
+            )
+            psk = matches[-1] if matches else ""
+
+        if not ssid or not psk:
+            run_cmd(["wpa_cli", "-p", str(wpa_ctrl), "-i", ctrl_if, "p2p_group_remove", go_vif], timeout=2.0)
+            errors.append(f"{freq}MHz missing ssid or psk")
+            continue
+
+        configure_go_networking(go_vif)
+        active_freq = get_iface_freq(go_vif) or freq
+        if active_freq == 2437:
+            run_cmd(
+                ["wpa_cli", "-p", str(wpa_ctrl), "-i", ctrl_if, "p2p_listen", "60"],
+                timeout=3.0,
+            )
+
+        mac = (kv.get("p2p_device_address") or kv.get("address") or virt_mac).upper()
+        state = {
+            "iface": go_vif,
+            "base_iface": base_iface,
+            "ssid": ssid,
+            "psk": psk,
+            "mac": mac,
+            "ip": GO_IP,
+            "freq": active_freq,
+            "concurrent": True,
+        }
+        return state, go_vif, (active_freq == 2437)
+
+    stop_pidfile(GO_RUN_DIR / "wpa.pid", wait_sec=2.0)
+    run_cmd(["iw", "dev", go_vif, "del"], timeout=2.0)
+    raise RuntimeError("Concurrent standalone P2P-GO failed across all frequencies: " + "; ".join(errors))
+
+
+def start_legacy_exclusive_go(
+    base_iface: str,
+    phy: str,
+    candidates: list[int],
+) -> dict[str, Any]:
+    touch_file(GO_RUN_DIR / "exclusive_mode", 0o644)
+    wpa_ctrl = GO_RUN_DIR / "wpa_ctrl"
+    wpa_ctrl.mkdir(parents=True, exist_ok=True)
+    os.chmod(wpa_ctrl, 0o700)
+
+    wpa_conf = GO_RUN_DIR / "wpa.conf"
+    wpa_log = GO_RUN_DIR / "wpa.log"
+    wpa_pid = GO_RUN_DIR / "wpa.pid"
+
+    touch_file(wpa_log, 0o644)
+
+    write_text_file(
+        wpa_conf,
+        (
+            f"ctrl_interface={wpa_ctrl}\n"
+            "device_name=linuDrop\n"
+            "device_type=1-0050F204-1\n"
+            "p2p_go_intent=15\n"
+            "p2p_no_group_iface=0\n"
+            "p2p_listen_reg_class=81\n"
+            "p2p_listen_channel=6\n"
+            "p2p_ssid_postfix=-linuDrop\n"
+        ),
+        mode=0o600,
+    )
+
+    run_cmd(["nmcli", "device", "set", base_iface, "managed", "no"], timeout=4.0)
+    run_cmd(["systemctl", "stop", "wpa_supplicant"], timeout=6.0)
+    time.sleep(0.8)
+    run_cmd(["ip", "link", "set", base_iface, "down"], timeout=3.0)
+    run_cmd(["ip", "addr", "flush", "dev", base_iface], timeout=3.0)
+    run_cmd(["iw", "dev", base_iface, "set", "type", "managed"], timeout=3.0)
+    up_res = run_cmd(["ip", "link", "set", base_iface, "up"], timeout=4.0)
+    if up_res.returncode != 0:
+        raise RuntimeError(f"Failed to bring {base_iface} up in exclusive fallback: {up_res.stderr.strip()}")
+
+    wpa_res = run_cmd(
+        [
+            "wpa_supplicant",
+            "-B",
+            "-i",
+            base_iface,
+            "-c",
+            str(wpa_conf),
+            "-f",
+            str(wpa_log),
+            "-P",
+            str(wpa_pid),
+        ],
+        timeout=5.0,
+        daemon=True,
+    )
+    if wpa_res.returncode != 0:
+        raise RuntimeError("Standalone wpa_supplicant failed to launch")
+    time.sleep(1.0)
+
+    chosen_freq = candidates[0] if candidates else 2437
+    try_freqs = [chosen_freq] + ([2437] if chosen_freq != 2437 else [])
+    p2p_if = ""
+    for freq in try_freqs:
+        run_cmd(
+            [
+                "wpa_cli",
+                "-p",
+                str(wpa_ctrl),
+                "-i",
+                base_iface,
+                "p2p_group_add",
+                f"freq={freq}",
+            ],
+            timeout=4.0,
+        )
+        deadline = time.monotonic() + 3.5
+        while time.monotonic() < deadline:
+            pifs = list_p2p_ifaces(base_iface)
+            if pifs:
+                p2p_if = pifs[0]
+                chosen_freq = freq
+                break
+            time.sleep(0.2)
+        if p2p_if:
+            break
+
+    if not p2p_if:
+        p2p_if = base_iface
+
+    status_out = run_cmd(
+        ["wpa_cli", "-p", str(wpa_ctrl), "-i", p2p_if, "status"], timeout=3.0
+    ).stdout
+    kv: dict[str, str] = {}
+    for line in status_out.splitlines():
+        if "=" in line:
+            k, v = line.split("=", 1)
+            kv[k.strip()] = v.strip()
+
+    ssid = kv.get("ssid", "") or get_iface_ssid(p2p_if)
+    psk_lines = [
+        ln.strip()
+        for ln in run_cmd(
+            ["wpa_cli", "-p", str(wpa_ctrl), "-i", p2p_if, "p2p_get_passphrase"],
+            timeout=3.0,
+        ).stdout.splitlines()
+        if ln.strip()
+    ]
+    psk = psk_lines[-1] if psk_lines else ""
+    if (not psk or psk == "FAIL") and wpa_log.exists():
+        matches = re.findall(
+            r'passphrase="([^"]+)"', wpa_log.read_text(encoding="utf-8", errors="ignore")
+        )
+        psk = matches[-1] if matches else ""
+
+    if not ssid or not psk:
+        raise RuntimeError(f"Exclusive fallback failed to obtain P2P credentials on {p2p_if}")
+
+    mac = (kv.get("p2p_device_address", "").strip().upper()) or get_p2p_device_mac(
+        phy, p2p_if
+    )
+    configure_go_networking(p2p_if)
+    active_freq = get_iface_freq(p2p_if) or chosen_freq
+    if active_freq == 2437:
+        run_cmd(
+            ["wpa_cli", "-p", str(wpa_ctrl), "-i", base_iface, "p2p_listen", "60"],
+            timeout=3.0,
+        )
+
+    return {
+        "iface": p2p_if,
+        "base_iface": base_iface,
+        "ssid": ssid,
+        "psk": psk,
+        "mac": mac,
+        "ip": GO_IP,
+        "freq": active_freq,
+        "concurrent": False,
+    }
+
+
+def cmd_stop(base_iface: str | None = None) -> int:
+    stop_pidfile(GO_RUN_DIR / "supervisor.pid", wait_sec=6.0)
+    resolved_base, _, _ = detect_saved_go_context(base_iface)
+    if GO_RUN_DIR.exists() or list_p2p_ifaces(resolved_base):
+        cleanup_go(resolved_base, preserve_error_log=False)
+    return 0
+
+
+def cmd_start(base_iface: str = "wlp1s0", band_or_freq: str = "5g") -> int:
+    cmd_stop(base_iface)
+    bus = get_system_bus()
+
+    ensure_run_dir(GO_RUN_DIR)
+    write_text_file(GO_RUN_DIR / "supervisor.pid", f"{os.getpid()}\n", 0o644)
+    install_signal_handlers()
+
+    started_ok = False
+    try:
+        if not Path(f"/sys/class/net/{base_iface}").exists():
+            raise RuntimeError(f"Base wireless interface '{base_iface}' does not exist")
+
+        phy, concurrent_candidates, exclusive_candidates = build_candidate_freqs(base_iface, band_or_freq, bus)
+        used_ext_listen = False
+        concurrent_err: Exception | None = None
+
+        if bus is not None and concurrent_candidates:
+            try:
+                state, _, used_ext_listen = start_concurrent_go(
+                    bus, base_iface, phy, concurrent_candidates
+                )
+            except Exception as exc:
+                concurrent_err = exc
+                cleanup_go(base_iface, preserve_error_log=True)
+                state = {}
+        else:
+            concurrent_err = RuntimeError("System D-Bus unavailable or no concurrent candidates")
+            state = {}
+
+        if not state:
+            try:
+                state = start_legacy_exclusive_go(base_iface, phy, exclusive_candidates)
+            except Exception as fallback_exc:
+                raise RuntimeError(
+                    f"{concurrent_err}; exclusive fallback also failed: {fallback_exc}"
+                ) from fallback_exc
+
+        atomic_write_json(GO_RUN_DIR / "state.json", state, 0o644)
+        touch_file(GO_RUN_DIR / "ready", 0o644)
+        started_ok = True
+
+        start_ts = time.monotonic()
+        last_listen_refresh = start_ts
+        while not STOP_REQUESTED and (time.monotonic() - start_ts) < SUPERVISE_TIMEOUT_SEC:
+            time.sleep(0.5)
+            now = time.monotonic()
+            if not used_ext_listen and (now - last_listen_refresh) >= 55.0:
+                last_listen_refresh = now
+                if state.get("freq") == 2437:
+                    if state.get("concurrent"):
+                        active_go_if = state.get("iface", go_vif_name(base_iface))
+                        p2p_dev_sub = f"p2p-dev-{active_go_if}"
+                        ctrl_if = p2p_dev_sub if (GO_RUN_DIR / "wpa_ctrl" / p2p_dev_sub).exists() else active_go_if
+                        run_cmd(
+                            [
+                                "wpa_cli",
+                                "-p",
+                                str(GO_RUN_DIR / "wpa_ctrl"),
+                                "-i",
+                                ctrl_if,
+                                "p2p_listen",
+                                "60",
+                            ],
+                            timeout=3.0,
+                        )
+                    else:
+                        run_cmd(
+                            [
+                                "wpa_cli",
+                                "-p",
+                                str(GO_RUN_DIR / "wpa_ctrl"),
+                                "-i",
+                                base_iface,
+                                "p2p_listen",
+                                "60",
+                            ],
+                            timeout=3.0,
+                        )
+        return 0
+    except Exception as exc:
+        try:
+            write_text_file(GO_RUN_DIR / "error.log", f"{exc}\n", 0o644)
+        except Exception:
+            pass
+        return 1
+    finally:
+        cleanup_go(base_iface, preserve_error_log=not started_ok)
+
+
+# ---------------------------------------------------------------------------
+# Inbound Ephemeral Virtual Station (`client-start` / `client-stop`)
+# ---------------------------------------------------------------------------
+
+DHCLIENT_HOOK_SCRIPT = """#!/usr/bin/env python3
+import ipaddress
+import os
+import subprocess
+import sys
+
+reason = os.environ.get("reason", "")
+if reason not in ("BOUND", "RENEW", "REBIND", "REBOOT"):
+    sys.exit(0)
+
+iface = os.environ.get("interface", "p2p-wlp1s0-cl")
+ip_addr = os.environ.get("new_ip_address", "").strip()
+if not ip_addr:
+    sys.exit(0)
+
+mask = os.environ.get("new_subnet_mask", "").strip() or "255.255.255.0"
+try:
+    prefix = ipaddress.IPv4Network(f"0.0.0.0/{mask}", strict=False).prefixlen
+except Exception:
+    prefix = 24
+
+subprocess.run(
+    ["ip", "addr", "replace", f"{ip_addr}/{prefix}", "dev", iface],
+    check=False,
+)
+
+peer_ip = os.environ.get("new_dhcp_server_identifier", "").strip()
+if not peer_ip:
+    routers = os.environ.get("new_routers", "").strip().split()
+    if routers:
+        peer_ip = routers[0]
+if not peer_ip:
+    octets = ip_addr.split(".")
+    if len(octets) == 4:
+        peer_ip = f"{octets[0]}.{octets[1]}.{octets[2]}.1"
+
+if peer_ip:
+    peer_file = "/run/linudrop-p2p-client/peer_ip"
+    with open(peer_file, "w", encoding="utf-8") as fh:
+        fh.write(peer_ip + "\\n")
+    os.chmod(peer_file, 0o644)
+    subprocess.run(
+        [
+            "ip",
+            "route",
+            "replace",
+            f"{peer_ip}/32",
+            "dev",
+            iface,
+            "src",
+            ip_addr,
+            "metric",
+            "50",
+        ],
+        check=False,
+    )
+"""
+
+
+def cleanup_client(preserve_error_log: bool = False) -> None:
+    stop_pidfile(CLIENT_RUN_DIR / "dhclient.pid", wait_sec=2.0)
+    run_cmd(["pkill", "-f", str(CLIENT_RUN_DIR / "dhclient.pid")], timeout=2.0)
+    stop_pidfile(CLIENT_RUN_DIR / "wpa.pid", wait_sec=2.0)
+    run_cmd(["pkill", "-f", str(CLIENT_RUN_DIR / "wpa.conf")], timeout=2.0)
+
+    targets = {"linudrop0"}
+    for blk in parse_iw_dev_blocks():
+        ifname = blk.get("ifname", "")
+        if ifname.endswith("-cl") or ifname == "linudrop0":
+            targets.add(ifname)
+
+    for vif in targets:
+        run_cmd(
+            ["firewall-cmd", "--zone=trusted", f"--remove-interface={vif}"],
+            timeout=4.0,
+        )
+        if Path(f"/sys/class/net/{vif}").exists():
+            run_cmd(["ip", "link", "set", vif, "down"], timeout=2.0)
+            run_cmd(["iw", "dev", vif, "del"], timeout=3.0)
+
+    if CLIENT_RUN_DIR.exists():
+        if preserve_error_log and (CLIENT_RUN_DIR / "error.log").exists():
+            for child in CLIENT_RUN_DIR.iterdir():
+                if child.name != "error.log":
+                    if child.is_dir():
+                        shutil.rmtree(child, ignore_errors=True)
+                    else:
+                        child.unlink(missing_ok=True)
+        else:
+            shutil.rmtree(CLIENT_RUN_DIR, ignore_errors=True)
+
+
+def get_iface_ipv4(ifname: str) -> str:
+    out = run_cmd(["ip", "-4", "-o", "addr", "show", "dev", ifname], timeout=3.0).stdout
+    m = re.search(r"\binet\s+(\d+\.\d+\.\d+\.\d+)/(\d+)", out)
+    return m.group(1) if m else ""
+
+
+def resolve_client_peer_ip(local_ip: str) -> str:
+    peer_file = CLIENT_RUN_DIR / "peer_ip"
+    if peer_file.exists():
+        val = peer_file.read_text(encoding="utf-8").strip()
+        if val:
+            return val
+
+    leases_file = CLIENT_RUN_DIR / "dhclient.leases"
+    if leases_file.exists():
+        content = leases_file.read_text(encoding="utf-8", errors="ignore")
+        m = re.findall(r"option\s+dhcp-server-identifier\s+(\d+\.\d+\.\d+\.\d+);", content)
+        if m:
+            return m[-1]
+        m = re.findall(r"option\s+routers\s+(\d+\.\d+\.\d+\.\d+)", content)
+        if m:
+            return m[-1]
+
+    parts = local_ip.split(".")
+    if len(parts) == 4:
+        return f"{parts[0]}.{parts[1]}.{parts[2]}.1"
+    return GO_IP
+
+
+def cmd_client_stop(base_iface: str | None = None) -> int:
+    stop_pidfile(CLIENT_RUN_DIR / "supervisor.pid", wait_sec=5.0)
+    has_cl = False
+    if base_iface and Path(f"/sys/class/net/{client_vif_name(base_iface)}").exists():
+        has_cl = True
+    if Path("/sys/class/net/linudrop0").exists():
+        has_cl = True
+    for blk in parse_iw_dev_blocks():
+        if blk.get("ifname", "").endswith("-cl"):
+            has_cl = True
+            break
+    if CLIENT_RUN_DIR.exists() or has_cl:
+        cleanup_client(preserve_error_log=False)
+    return 0
+
+
+def cmd_client_start(
+    base_iface: str,
+    ssid: str,
+    psk: str,
+    freq_mhz: int = 0,
+) -> int:
+    client_vif = client_vif_name(base_iface)
+    cmd_client_stop(base_iface)
+    ensure_run_dir(CLIENT_RUN_DIR)
+    write_text_file(CLIENT_RUN_DIR / "supervisor.pid", f"{os.getpid()}\n", 0o644)
+    install_signal_handlers()
+
+    started_ok = False
+    try:
+        if not Path(f"/sys/class/net/{base_iface}").exists():
+            raise RuntimeError(f"Base wireless interface '{base_iface}' does not exist")
+        if not ssid or not psk:
+            raise RuntimeError("Target SSID and PSK must both be non-empty")
+
+        bus = get_system_bus()
+        phy = get_phy_name(base_iface)
+        virt_mac = compute_virtual_sta_mac(base_iface, offset=0x23, phy=phy)
+
+        run_cmd(["iw", "dev", client_vif, "del"], timeout=2.0)
+
+        add_res = run_cmd(
+            [
+                "iw",
+                "phy",
+                phy,
+                "interface",
+                "add",
+                client_vif,
+                "type",
+                "managed",
+                "addr",
+                virt_mac,
+            ],
+            timeout=4.0,
+        )
+        if add_res.returncode != 0:
+            raise RuntimeError(
+                f"Hardware rejected virtual STA {client_vif} on {phy}: {add_res.stderr.strip()}"
+            )
+
+        if bus is not None:
+            nm_set_unmanaged(bus, client_vif, retries=3, interval=0.1)
+
+        up_res = run_cmd(["ip", "link", "set", client_vif, "up"], timeout=4.0)
+        if up_res.returncode != 0:
+            raise RuntimeError(
+                f"Failed to bring {client_vif} up: {up_res.stderr.strip()}"
+            )
+
+        run_cmd(["sysctl", "-w", f"net.ipv4.conf.{client_vif}.rp_filter=2"], timeout=3.0)
+        run_cmd(
+            ["firewall-cmd", "--zone=trusted", f"--add-interface={client_vif}"],
+            timeout=5.0,
+        )
+
+        wpa_ctrl = CLIENT_RUN_DIR / "wpa_ctrl"
+        wpa_ctrl.mkdir(parents=True, exist_ok=True)
+        os.chmod(wpa_ctrl, 0o700)
+
+        wpa_conf = CLIENT_RUN_DIR / "wpa.conf"
+        wpa_log = CLIENT_RUN_DIR / "wpa.log"
+        wpa_pid = CLIENT_RUN_DIR / "wpa.pid"
+
+        touch_file(wpa_log, 0o644)
+
+        is_raw_hex_psk = len(psk) == 64 and all(c in "0123456789abcdefABCDEF" for c in psk)
+        formatted_psk = psk if is_raw_hex_psk else f'"{psk}"'
+
+        scan_freq_line = f"    scan_freq={freq_mhz}\n" if freq_mhz > 0 else ""
+        write_text_file(
+            wpa_conf,
+            (
+                f"ctrl_interface={wpa_ctrl}\n"
+                "p2p_disabled=1\n"
+                "ap_scan=1\n"
+                "network={\n"
+                f'    ssid="{ssid}"\n'
+                f"    psk={formatted_psk}\n"
+                "    key_mgmt=WPA-PSK\n"
+                "    scan_ssid=1\n"
+                f"{scan_freq_line}"
+                "}\n"
+            ),
+            mode=0o600,
+        )
+
+        wpa_res = run_cmd(
+            [
+                "wpa_supplicant",
+                "-B",
+                "-i",
+                client_vif,
+                "-c",
+                str(wpa_conf),
+                "-f",
+                str(wpa_log),
+                "-P",
+                str(wpa_pid),
+            ],
+            timeout=5.0,
+            daemon=True,
+        )
+        if wpa_res.returncode != 0:
+            raise RuntimeError(f"Standalone wpa_supplicant failed to launch on {client_vif}")
+
+        ping_deadline = time.monotonic() + 2.5
+        pinged = False
+        while time.monotonic() < ping_deadline:
+            ping_res = run_cmd(["wpa_cli", "-p", str(wpa_ctrl), "-i", client_vif, "ping"], timeout=2.0)
+            if "PONG" in ping_res.stdout:
+                pinged = True
+                break
+            time.sleep(0.15)
+        if not pinged:
+            raise RuntimeError(f"wpa_supplicant on {client_vif} failed to respond to ping")
+
+        if freq_mhz > 0:
+            run_cmd(
+                ["wpa_cli", "-p", str(wpa_ctrl), "-i", client_vif, "scan", f"freq={freq_mhz}"],
+                timeout=3.0,
+            )
+
+        assoc_start = time.monotonic()
+        fallback_full_scan_sent = False
+        retry_scan_sent = False
+        last_state = "unknown"
+        associated = False
+
+        while not STOP_REQUESTED and (time.monotonic() - assoc_start) < 18.0:
+            status_out = run_cmd(
+                ["wpa_cli", "-p", str(wpa_ctrl), "-i", client_vif, "status"], timeout=2.0
+            ).stdout
+            kv: dict[str, str] = {}
+            for line in status_out.splitlines():
+                if "=" in line:
+                    k, v = line.split("=", 1)
+                    kv[k.strip()] = v.strip()
+            cur_state = kv.get("wpa_state", "unknown")
+            last_state = cur_state
+            if cur_state == "COMPLETED":
+                associated = True
+                break
+
+            elapsed = time.monotonic() - assoc_start
+            if elapsed >= 2.5 and not fallback_full_scan_sent:
+                fallback_full_scan_sent = True
+                if freq_mhz > 0:
+                    run_cmd(
+                        ["wpa_cli", "-p", str(wpa_ctrl), "-i", client_vif, "set_network", "0", "scan_freq", ""],
+                        timeout=2.0,
+                    )
+                run_cmd(
+                    ["wpa_cli", "-p", str(wpa_ctrl), "-i", client_vif, "scan"],
+                    timeout=3.0,
+                )
+            elif elapsed >= 10.0 and not retry_scan_sent and last_state in ("inactive", "disconnected"):
+                retry_scan_sent = True
+                run_cmd(
+                    ["wpa_cli", "-p", str(wpa_ctrl), "-i", client_vif, "scan"],
+                    timeout=3.0,
+                )
+
+            time.sleep(0.25)
+
+        if not associated:
+            raise RuntimeError(
+                f"Timed out associating {client_vif} to '{ssid}' (last wpa state: {last_state})"
+            )
+
+        hook_path = CLIENT_RUN_DIR / "dhclient-script"
+        write_text_file(hook_path, DHCLIENT_HOOK_SCRIPT, mode=0o755)
+        run_cmd(["chcon", "-t", "bin_t", str(hook_path)], timeout=2.0)
+
+        dh_res = run_cmd(
+            [
+                "dhclient",
+                "-4",
+                "-1",
+                "-pf",
+                str(CLIENT_RUN_DIR / "dhclient.pid"),
+                "-lf",
+                str(CLIENT_RUN_DIR / "dhclient.leases"),
+                "-sf",
+                str(hook_path),
+                client_vif,
+            ],
+            timeout=12.0,
+            daemon=True,
+        )
+        if dh_res.returncode != 0:
+            raise RuntimeError(
+                f"dhclient failed on {client_vif} (exit {dh_res.returncode})"
+            )
+
+        local_ip = get_iface_ipv4(client_vif)
+        if not local_ip:
+            raise RuntimeError(f"No IPv4 address assigned to {client_vif} after DHCP")
+
+        peer_ip = resolve_client_peer_ip(local_ip)
+        run_cmd(
+            [
+                "ip",
+                "route",
+                "replace",
+                f"{peer_ip}/32",
+                "dev",
+                client_vif,
+                "src",
+                local_ip,
+                "metric",
+                "50",
+            ],
+            timeout=3.0,
+        )
+
+        active_freq = get_iface_freq(client_vif) or int(freq_mhz)
+        state = {
+            "iface": client_vif,
+            "base_iface": base_iface,
+            "ssid": ssid,
+            "local_ip": local_ip,
+            "peer_ip": peer_ip,
+            "freq": active_freq,
+            "concurrent": True,
+        }
+        atomic_write_json(CLIENT_RUN_DIR / "state.json", state, 0o644)
+        touch_file(CLIENT_RUN_DIR / "ready", 0o644)
+        started_ok = True
+
+        start_ts = time.monotonic()
+        while not STOP_REQUESTED and (time.monotonic() - start_ts) < SUPERVISE_TIMEOUT_SEC:
+            time.sleep(0.5)
+        return 0
+    except Exception as exc:
+        try:
+            write_text_file(CLIENT_RUN_DIR / "error.log", f"{exc}\n", 0o644)
+        except Exception:
+            pass
+        return 1
+    finally:
+        cleanup_client(preserve_error_log=not started_ok)
+
+
+# ---------------------------------------------------------------------------
+# BlueZ BLE Experimental Support (`ensure-ble-ready`)
+# ---------------------------------------------------------------------------
+
+
+def cmd_ensure_ble_ready() -> int:
+    conf_path = Path("/etc/bluetooth/main.conf")
+    content = ""
+    if conf_path.exists():
+        try:
+            content = conf_path.read_text(encoding="utf-8", errors="ignore")
+        except Exception:
+            content = ""
+
+    lines = content.splitlines()
+    already_enabled = False
+    for line in lines:
+        stripped = line.strip()
+        if not stripped.startswith("#"):
+            if re.match(r"^Experimental\s*=\s*true\b", stripped, re.IGNORECASE):
+                already_enabled = True
+                break
+
+    dropin_path = Path("/etc/systemd/system/bluetooth.service.d/99-linudrop-ble.conf")
+    dropin_ok = False
+    expected_dropin = (
+        "[Service]\n"
+        "ExecStart=\n"
+        "ExecStart=/usr/libexec/bluetooth/bluetoothd --experimental -P bap,bass,mcp,vcp,micp,ccp,csip,tmap,gmap\n"
+    )
+    if dropin_path.exists():
+        try:
+            d_content = dropin_path.read_text(encoding="utf-8", errors="ignore")
+            if "-P bap,bass,mcp,vcp,micp,ccp,csip,tmap,gmap" in d_content:
+                dropin_ok = True
+        except Exception:
+            pass
+
+    is_active = (
+        subprocess.run(["systemctl", "is-active", "--quiet", "bluetooth.service"], check=False).returncode == 0
+    )
+
+    if already_enabled and dropin_ok and is_active:
+        print('{"experimental": true, "noplugin_le_audio": true, "restarted": false}')
+        return 0
+
+    new_lines: list[str] = []
+    found_experimental = False
+    found_general = False
+
+    for line in lines:
+        stripped = line.strip()
+        if stripped.lower() == "[general]":
+            found_general = True
+            new_lines.append(line)
+            continue
+        if re.match(r"^#?\s*Experimental\s*=", stripped, re.IGNORECASE):
+            new_lines.append("Experimental = true")
+            found_experimental = True
+        else:
+            new_lines.append(line)
+
+    if not found_experimental:
+        if found_general:
+            updated_lines: list[str] = []
+            inserted = False
+            for line in new_lines:
+                updated_lines.append(line)
+                if line.strip().lower() == "[general]" and not inserted:
+                    updated_lines.append("Experimental = true")
+                    inserted = True
+            new_lines = updated_lines
+        else:
+            new_lines = ["[General]", "Experimental = true"] + lines
+
+    new_content = "\n".join(new_lines) + ("\n" if new_lines else "")
+
+    try:
+        conf_path.parent.mkdir(parents=True, exist_ok=True)
+        tmp_path = conf_path.with_name(f"{conf_path.name}.tmp")
+        tmp_path.write_text(new_content, encoding="utf-8")
+        os.chmod(tmp_path, 0o644)
+        os.replace(tmp_path, conf_path)
+    except Exception as exc:
+        sys.stderr.write(f"Error writing {conf_path}: {exc}\n")
+        return 1
+
+    try:
+        dropin_path.parent.mkdir(parents=True, exist_ok=True)
+        os.chmod(dropin_path.parent, 0o755)
+        tmp_dropin = dropin_path.with_name(f"{dropin_path.name}.tmp")
+        tmp_dropin.write_text(expected_dropin, encoding="utf-8")
+        os.chmod(tmp_dropin, 0o644)
+        os.replace(tmp_dropin, dropin_path)
+    except Exception as exc:
+        sys.stderr.write(f"Error writing {dropin_path}: {exc}\n")
+        return 1
+
+    try:
+        subprocess.run(["systemctl", "daemon-reload"], check=True)
+        subprocess.run(["systemctl", "restart", "bluetooth.service"], check=True)
+    except Exception as exc:
+        sys.stderr.write(f"Error restarting bluetooth.service: {exc}\n")
+        return 1
+
+    deadline = time.monotonic() + 2.0
+    while time.monotonic() < deadline:
+        if subprocess.run(["systemctl", "is-active", "--quiet", "bluetooth.service"], check=False).returncode == 0:
+            break
+        time.sleep(0.1)
+
+    print('{"experimental": true, "noplugin_le_audio": true, "restarted": true}')
+    return 0
+
+
+# ---------------------------------------------------------------------------
+# CLI Entrypoint
+# ---------------------------------------------------------------------------
+
+USAGE_TEXT = """Usage:
+  linudrop-p2p-go start [base_iface] [band_or_freq]
+  linudrop-p2p-go stop [base_iface]
+  linudrop-p2p-go client-start <base_iface> <ssid> <psk> [freq_mhz]
+  linudrop-p2p-go client-stop [base_iface]
+  linudrop-p2p-go ensure-ble-ready
+
+Subcommands:
+  start           Start concurrent Wi-Fi Direct Group Owner (default: wlp1s0 5g)
+  stop            Stop active Group Owner supervisor and clean up virtual P2P VIFs
+  client-start    Create concurrent virtual STA client and associate to peer GO
+  client-stop     Stop active virtual STA supervisor and delete virtual client VIF
+  ensure-ble-ready Enable BlueZ Experimental = true and restart bluetooth service
+"""
+
+
+def main(argv: list[str]) -> int:
+    if len(argv) >= 2 and argv[1] in ("-h", "--help", "help"):
+        sys.stdout.write(USAGE_TEXT)
+        return 0
+
+    cmd = argv[1] if len(argv) >= 2 else "start"
+
+    if cmd == "start":
+        base_iface = argv[2] if len(argv) >= 3 else "wlp1s0"
+        band_or_freq = argv[3] if len(argv) >= 4 else "5g"
+        return cmd_start(base_iface, band_or_freq)
+
+    if cmd == "stop":
+        base_iface = argv[2] if len(argv) >= 3 else None
+        return cmd_stop(base_iface)
+
+    if cmd == "client-start":
+        if len(argv) < 5:
+            sys.stderr.write(
+                "Error: client-start requires <base_iface> <ssid> <psk> [freq_mhz]\n"
+            )
+            sys.stderr.write(USAGE_TEXT)
+            return 2
+        base_iface = argv[2]
+        ssid = argv[3]
+        psk = argv[4]
+        try:
+            freq_mhz = int(argv[5]) if len(argv) >= 6 else 0
+        except ValueError:
+            freq_mhz = 0
+        return cmd_client_start(base_iface, ssid, psk, freq_mhz)
+
+    if cmd == "client-stop":
+        base_iface = argv[2] if len(argv) >= 3 else None
+        return cmd_client_stop(base_iface)
+
+    if cmd == "ensure-ble-ready":
+        return cmd_ensure_ble_ready()
+
+    sys.stderr.write(f"Error: unknown command '{cmd}'\n")
+    sys.stderr.write(USAGE_TEXT)
+    return 2
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv))

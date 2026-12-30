@@ -1,2 +1,7 @@
 /target
+TESTSEND/
+__pycache__/
+*.pyc
+.gemini/
+*.log
 .DS_Store

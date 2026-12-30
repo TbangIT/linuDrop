@@ -1,0 +1,8 @@
+{
+  "uuid": "linudrop@linudrop.org",
+  "name": "linuDrop",
+  "description": "Native Connection Center for linuDrop (Realme/OPPO/Xiaomi/OnePlus/oConnect file sharing)",
+  "shell-version": ["47", "48", "49", "50"],
+  "version": 1,
+  "url": "https://github.com/Tinnci/cattysend"
+}

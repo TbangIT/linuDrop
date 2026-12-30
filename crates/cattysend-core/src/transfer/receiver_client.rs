@@ -181,11 +181,48 @@ impl ReceiverClient {
             .danger_accept_invalid_certs(true)
             .build()?;
 
-        let response = client.get(&download_url).send().await?;
-        let zip_bytes = response.bytes().await?;
+        let mut response = client.get(&download_url).send().await?;
+        anyhow::ensure!(
+            response.status().is_success(),
+            "Download failed with HTTP status {}",
+            response.status()
+        );
+
+        const MAX_PREALLOC: usize = 128 * 1024 * 1024;
+        let expected_total = response
+            .content_length()
+            .filter(|&len| len > 0)
+            .unwrap_or(total_size)
+            .max(1);
+        let initial_cap = usize::try_from(expected_total)
+            .unwrap_or(MAX_PREALLOC)
+            .min(MAX_PREALLOC);
+        let mut zip_buf = Vec::with_capacity(initial_cap);
+        let progress_step = (expected_total / 200).max(65_536);
+        let mut last_reported: u64 = 0;
+
+        while let Some(chunk) = response.chunk().await? {
+            zip_buf.extend_from_slice(&chunk);
+            let downloaded = zip_buf.len() as u64;
+            let reported_total = expected_total.max(downloaded);
+            if last_reported == 0
+                || downloaded >= expected_total
+                || downloaded.saturating_sub(last_reported) >= progress_step
+            {
+                callback.on_progress(downloaded, reported_total);
+                last_reported = downloaded;
+            }
+        }
+
+        let final_downloaded = zip_buf.len() as u64;
+        if final_downloaded > last_reported {
+            callback.on_progress(final_downloaded, expected_total.max(final_downloaded));
+        }
 
         // 解压 ZIP
-        let files = self.extract_zip(&zip_bytes, callback, total_size).await?;
+        let files = self
+            .extract_zip(&zip_buf, callback, total_size.max(1))
+            .await?;
 
         // 发送完成状态
         msg_id += 1;

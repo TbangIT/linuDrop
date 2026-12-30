@@ -15,12 +15,16 @@ bluer = { workspace = true }
 
 # Networking
 axum = { workspace = true, features = ["ws"] }
+hyper = { version = "1", features = ["server", "http1"] }
+hyper-util = { version = "0.1", features = ["tokio", "server-auto", "http1"] }
+tower-service = "0.3"
 tokio-tungstenite = { workspace = true, features = ["native-tls"] }
 reqwest = { workspace = true }
 
 # TLS
 native-tls = "0.2"
 tokio-native-tls = "0.3"
+openssl = "0.10"
 
 # Serialization
 serde = { workspace = true }

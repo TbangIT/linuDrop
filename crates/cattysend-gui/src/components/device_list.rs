@@ -42,11 +42,11 @@ pub fn DeviceList(
                                 _ => "💻"
                             };
 
-                            rsx! {
+                            let addr_click = addr.clone(); rsx! {
                                 div {
                                     key: "{addr}",
                                     class: "{class_name}",
-                                    onclick: move |_| on_select.call(addr.clone()),
+                                    onclick: move |_| on_select.call(addr_click.clone()),
 
                                     div { class: "device-icon", "{icon}" }
 

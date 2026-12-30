@@ -6,6 +6,7 @@
 //! - HTTP/WebSocket 服务
 //! - 通过 Unix Socket 与 CLI 通信
 
+mod dbus_service;
 mod service;
 
 use anyhow::Result;
@@ -24,11 +25,10 @@ async fn main() -> Result<()> {
         )
         .try_init();
 
-    tracing::info!("Cattysend Daemon starting...");
+    tracing::info!("linuDrop Daemon starting...");
 
-    // 启动 gRPC 服务
     if let Err(e) = service::run_service().await {
-        tracing::error!("服务运行错误: {:?}", e);
+        tracing::error!("Service error: {:?}", e);
     }
 
     Ok(())

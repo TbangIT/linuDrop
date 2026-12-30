@@ -167,7 +167,7 @@ impl Default for AppSettings {
             device_name: get_default_device_name(),
             brand_id: BrandId::Xiaomi,
             supports_5ghz: true,
-            wifi_interface: "wlan0".to_string(),
+            wifi_interface: crate::wifi::detect_default_wifi_interface(),
             download_dir: dirs::download_dir().unwrap_or_else(|| PathBuf::from(".")),
             auto_accept: false,
             verbose: false,
@@ -176,12 +176,18 @@ impl Default for AppSettings {
 }
 
 impl AppSettings {
-    /// 获取配置文件路径
+    /// Get configuration file path
     fn config_path() -> PathBuf {
-        let config_dir = dirs::config_dir()
-            .unwrap_or_else(|| PathBuf::from("."))
-            .join("cattysend");
-        config_dir.join("settings.toml")
+        let base = dirs::config_dir().unwrap_or_else(|| PathBuf::from("."));
+        let new_path = base.join("linudrop").join("settings.toml");
+        if new_path.exists() {
+            return new_path;
+        }
+        let legacy_path = base.join("cattysend").join("settings.toml");
+        if legacy_path.exists() {
+            return legacy_path;
+        }
+        new_path
     }
 
     /// 加载设置（如果文件不存在则使用默认值）
@@ -206,9 +212,12 @@ impl AppSettings {
         Self::default()
     }
 
-    /// 保存设置
+    /// Save settings to `~/.config/linudrop/settings.toml`
     pub fn save(&self) -> anyhow::Result<()> {
-        let path = Self::config_path();
+        let path = dirs::config_dir()
+            .unwrap_or_else(|| PathBuf::from("."))
+            .join("linudrop")
+            .join("settings.toml");
         if let Some(parent) = path.parent() {
             fs::create_dir_all(parent)?;
         }
@@ -236,7 +245,7 @@ impl AppSettings {
 fn get_default_device_name() -> String {
     hostname::get()
         .map(|h| h.to_string_lossy().to_string())
-        .unwrap_or_else(|_| "Cattysend".to_string())
+        .unwrap_or_else(|_| "linuDrop".to_string())
 }
 
 #[cfg(test)]

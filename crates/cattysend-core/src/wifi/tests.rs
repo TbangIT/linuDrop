@@ -25,7 +25,7 @@ fn test_p2p_info_serialization() {
     assert!(json.contains("\"psk\":"));
     assert!(json.contains("\"mac\":"));
     assert!(json.contains("\"port\":"));
-    assert!(json.contains("\"catShare\":")); // 不是 cat_share
+    assert!(!json.contains("\"catShare\":")); // omitted when None
 
     // 验证值
     let parsed: serde_json::Value = serde_json::from_str(&json).unwrap();
@@ -33,7 +33,7 @@ fn test_p2p_info_serialization() {
     assert_eq!(parsed["psk"], "password123");
     assert_eq!(parsed["mac"], "AA:BB:CC:DD:EE:FF");
     assert_eq!(parsed["port"], 8443);
-    assert_eq!(parsed["catShare"], 1);
+    assert!(parsed.get("catShare").is_none());
 }
 
 /// 验证 P2pInfo 反序列化与 CatShare 兼容
@@ -92,7 +92,7 @@ fn test_p2p_info_with_encryption() {
 
     assert_eq!(info.id, Some("sender123".to_string()));
     assert_eq!(info.key, Some("public_key_base64".to_string()));
-    assert_eq!(info.cat_share, Some(1));
+    assert_eq!(info.cat_share, None);
 }
 
 /// 验证 get_server_url 方法
@@ -120,7 +120,7 @@ fn test_p2p_info_get_server_url() {
 fn test_p2p_config_default() {
     let config = P2pConfig::default();
 
-    assert_eq!(config.interface, "wlan0");
+    assert_eq!(config.interface, "wlp1s0");
     assert_eq!(config.ssid_prefix, "DIRECT-");
     assert!(config.use_5ghz);
 }
@@ -153,7 +153,7 @@ fn test_wifi_p2p_sender_with_config() {
 fn test_p2p_receiver_config_default() {
     let config = P2pReceiverConfig::default();
 
-    assert_eq!(config.main_interface, "wlan0");
+    assert_eq!(config.main_interface, "wlp1s0");
     assert!(config.p2p_device.is_none());
     assert!(config.preserve_wifi);
 }
@@ -163,6 +163,94 @@ fn test_wifi_p2p_receiver_new() {
     let receiver = WiFiP2pReceiver::new("wlan1");
 
     assert_eq!(receiver.active_interface(), "wlan1");
+}
+
+#[tokio::test]
+async fn test_wifi_p2p_sender_and_receiver_initial_state() {
+    let sender = WiFiP2pSender::new("wlan1");
+    assert!(!sender.is_concurrent().await);
+    assert!(sender.get_mac_address().is_ok());
+    assert!(sender.get_hotspot_ip().is_ok());
+
+    let receiver = WiFiP2pReceiver::new("wlan1");
+    assert_eq!(receiver.active_interface(), "wlan1");
+    assert_eq!(receiver.active_interface_name().await, "wlan1");
+    assert!(receiver.peer_ip().await.is_none());
+    assert!(!receiver.is_dual_connected().await);
+}
+
+#[test]
+fn test_parse_p2p_go_state_json_concurrent_and_fallback() {
+    let raw_concurrent = r#"{
+        "iface": "p2p-wlp1s0-0",
+        "base_iface": "wlp1s0",
+        "ssid": "DIRECT-xx-linuDrop",
+        "psk": "a1b2c3d4",
+        "mac": "BC:F4:D4:06:2F:2B",
+        "ip": "192.168.49.1",
+        "freq": 5180,
+        "concurrent": true
+    }"#;
+
+    let parsed = p2p_sender::parse_p2p_go_state_json(raw_concurrent, 8443, "wlp1s0").unwrap();
+    assert!(parsed.concurrent);
+    assert_eq!(parsed.ip, "192.168.49.1");
+    assert_eq!(parsed.info.ssid, "DIRECT-xx-linuDrop");
+    assert_eq!(parsed.info.psk, "a1b2c3d4");
+    assert_eq!(parsed.info.mac, "bc:f4:d4:06:2f:2b");
+    assert_eq!(parsed.info.freq, Some(5180));
+    assert_eq!(parsed.info.port, 8443);
+
+    let raw_fallback = r#"{
+        "iface": "wlp1s0",
+        "ssid": "DIRECT-legacy",
+        "psk": "87654321",
+        "mac": "02:11:22:33:44:55",
+        "freq": 2437,
+        "concurrent": false
+    }"#;
+
+    let fallback = p2p_sender::parse_p2p_go_state_json(raw_fallback, 9000, "wlp1s0").unwrap();
+    assert!(!fallback.concurrent);
+    assert_eq!(fallback.ip, "192.168.49.1");
+    assert_eq!(fallback.info.freq, Some(2437));
+    assert_eq!(fallback.info.port, 9000);
+}
+
+#[test]
+fn test_parse_p2p_client_state_json_and_stale_ssid_guard() {
+    let raw_client = r#"{
+        "iface": "linudrop0",
+        "base_iface": "wlp1s0",
+        "ssid": "DIRECT-phone123",
+        "local_ip": "192.168.49.2",
+        "peer_ip": "192.168.49.1",
+        "freq": 5180,
+        "concurrent": true
+    }"#;
+
+    // Matching SSID succeeds
+    let parsed =
+        p2p_receiver::parse_p2p_client_state_json(raw_client, "DIRECT-phone123").unwrap();
+    assert_eq!(parsed.iface, "linudrop0");
+    assert_eq!(parsed.ssid, "DIRECT-phone123");
+    assert_eq!(parsed.local_ip, "192.168.49.2");
+    assert_eq!(parsed.peer_ip.as_deref(), Some("192.168.49.1"));
+    assert_eq!(parsed.freq, Some(5180));
+    assert!(parsed.concurrent);
+
+    // Stale state file with different SSID must be rejected
+    assert!(p2p_receiver::parse_p2p_client_state_json(raw_client, "DIRECT-newssid").is_none());
+
+    // Missing local_ip must be rejected
+    let raw_missing_ip = r#"{
+        "iface": "linudrop0",
+        "ssid": "DIRECT-phone123",
+        "local_ip": ""
+    }"#;
+    assert!(
+        p2p_receiver::parse_p2p_client_state_json(raw_missing_ip, "DIRECT-phone123").is_none()
+    );
 }
 
 // ============================================================================

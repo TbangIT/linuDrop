@@ -59,7 +59,7 @@ impl Default for ReceiveOptions {
             device_name: hostname::get()
                 .map(|h| h.to_string_lossy().to_string())
                 .unwrap_or_else(|_| "Cattysend".to_string()),
-            wifi_interface: "wlan0".to_string(),
+            wifi_interface: "wlp1s0".to_string(),
             output_dir: dirs::download_dir().unwrap_or_else(|| PathBuf::from(".")),
             auto_accept: false,
             brand_id: crate::config::BrandId::Xiaomi,
@@ -85,12 +85,12 @@ impl Receiver {
         &self,
         callback: &C,
     ) -> anyhow::Result<Vec<PathBuf>> {
-        callback.on_status("启动接收模式...");
+        callback.on_status("Starting receive mode...");
 
-        // 获取 MAC 地址
+        // Get MAC address
         let mac = self.get_mac_address();
 
-        // 启动 GATT Server
+        // Start GATT Server
         let mut gatt_server = GattServer::new(
             mac,
             self.options.device_name.clone(),
@@ -104,43 +104,42 @@ impl Receiver {
         let _handle = gatt_server.start().await?;
 
         callback.on_status(&format!(
-            "正在广播为 '{}'，等待发送端连接...",
+            "Broadcasting as '{}', waiting for sender...",
             self.options.device_name
         ));
 
-        // 等待 P2P 信息
+        // Wait for P2P info
         let p2p_event = p2p_rx
             .recv()
             .await
             .ok_or_else(|| anyhow::anyhow!("P2P channel closed"))?;
 
-        // P2P 信息已由 GattServer 自动解密（如果提供了公钥）
         let p2p_info = p2p_event.p2p_info;
 
         if p2p_event.sender_public_key.is_some() {
-            callback.on_status("已接收并解密 P2P 信息");
+            callback.on_status("Received and decrypted P2P info");
         } else {
-            callback.on_status("已接收 P2P 信息");
+            callback.on_status("Received P2P info");
         }
 
-        callback.on_status(&format!("连接到 WiFi: {}", p2p_info.ssid));
+        callback.on_status(&format!("Connecting to Wi-Fi: {}", p2p_info.ssid));
 
-        // 连接到 WiFi P2P 热点（支持双连接）
         let mut wifi_receiver = WiFiP2pReceiver::new(&self.options.wifi_interface);
         let local_ip = wifi_receiver.connect(&p2p_info).await?;
 
-        // 显示连接状态
         if wifi_receiver.is_dual_connected().await {
-            callback.on_status(&format!("✅ 已连接（双连接模式），本地 IP: {}", local_ip));
+            callback.on_status(&format!("Connected (dual-link), local IP: {}", local_ip));
         } else {
-            callback.on_status(&format!("✅ 已连接，本地 IP: {}", local_ip));
+            callback.on_status(&format!("Connected, local IP: {}", local_ip));
         }
 
-        // 计算发送端 IP (通常是网关)
-        let sender_ip = self.get_gateway_ip(&local_ip);
+        let sender_ip = wifi_receiver
+            .peer_ip()
+            .await
+            .unwrap_or_else(|| self.get_gateway_ip(&local_ip));
 
         callback.on_status(&format!(
-            "连接到 WebSocket: wss://{}:{}/websocket",
+            "Connecting to WebSocket: wss://{}:{}/websocket",
             sender_ip, p2p_info.port
         ));
 
@@ -151,16 +150,19 @@ impl Receiver {
         };
 
         // 接收文件
+        let port = u16::try_from(p2p_info.port).unwrap_or(8443);
         let client = ReceiverClient::new(
             &sender_ip,
-            p2p_info.port as u16,
+            port,
             self.options.output_dir.clone(),
         );
 
-        let files = client.start(&adapter).await?;
+        let transfer_res = client.start(&adapter).await;
 
-        // 断开 WiFi 并清理虚拟接口
-        wifi_receiver.disconnect().await?;
+        // 断开 WiFi 并清理虚拟接口（确保错误分支也会清理）
+        let _ = wifi_receiver.disconnect().await;
+
+        let files = transfer_res?;
 
         callback.on_complete(files.clone());
 
